@@ -1,0 +1,360 @@
+"""Logic and window tests with a fake screen, fake OCR and a fake card database.
+Run:  python tests/test_app.py"""
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import fake_env  # noqa: E402
+
+fake_env.install()
+os.environ["HOME"] = tempfile.mkdtemp()            # keep test files out of the real Documents folder
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+import pokemon_card_scanner as app  # noqa: E402
+
+app.DATA_DIR = Path(os.environ["HOME"]) / "Documents" / "Pokemon Card Scanner"
+for k in ("SCANS_DIR", "EXPORT_DIR", "DEBUG_DIR", "BACKUP_DIR", "DECKS_DIR"):
+    setattr(app, k, app.DATA_DIR / getattr(app, k).name)
+for k in ("RECENT_FILE", "CARDS_FILE", "SETTINGS_FILE", "NAMES_FILE", "SETS_FILE"):
+    setattr(app, k, app.DATA_DIR / getattr(app, k).name)
+app.REQUEST_GAP = 0.0
+
+PASSED = []
+
+
+def check(name, cond, info=""):
+    if not cond:
+        raise AssertionError(f"FAILED: {name} {info}")
+    PASSED.append(name)
+
+
+# ------------------------------------------------------------------ fake database
+def make_card(cid, name, number, set_id, set_name, code, total, prices=None, supertype="Pokémon",
+              types=("Lightning",), subtypes=("Basic",)):
+    d = {"id": cid, "name": name, "supertype": supertype, "subtypes": list(subtypes), "hp": "60",
+         "types": list(types), "number": number, "rarity": "Common",
+         "set": {"id": set_id, "name": set_name, "ptcgoCode": code, "printedTotal": total,
+                 "series": "Test", "releaseDate": "2023/01/01"},
+         "images": {"small": f"img://{cid}", "large": f"img://{cid}/large"}}
+    if prices is not None:
+        d["tcgplayer"] = {"url": "x", "updatedAt": "2026/10/15",
+                          "prices": {k: {"market": v, "low": v / 2} for k, v in prices.items()}}
+    return d
+
+
+DB = [
+    make_card("sv3pt5-25", "Pikachu", "25", "sv3pt5", "151", "MEW", 165, {"normal": 0.5, "reverseHolofoil": 1.5}),
+    make_card("sv1-62", "Pikachu", "62", "sv1", "Scarlet & Violet", "SVI", 198, {"normal": 0.3}),
+    make_card("base1-58", "Pikachu", "58", "base1", "Base", "", 102, {"normal": 4.0, "1stEditionNormal": 40.0}),
+    make_card("sv1-63", "Raichu", "63", "sv1", "Scarlet & Violet", "SVI", 198, {"holofoil": 0.8}),
+    make_card("sv1-200", "Professor's Research", "189", "sv1", "Scarlet & Violet", "SVI", 198, {"normal": 0.2},
+              supertype="Trainer", types=(), subtypes=("Supporter",)),
+    make_card("sve-4", "Basic Lightning Energy", "4", "sve", "SV Energies", "SVE", 8, None,
+              supertype="Energy", types=(), subtypes=("Basic",)),
+]
+CALLS = []
+
+
+class Resp:
+    def __init__(self, data, status=200):
+        self._d, self.status_code = data, status
+
+    def json(self):
+        return self._d
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+
+def fake_api(path, params=None, timeout=20):
+    CALLS.append((path, dict(params or {})))
+    params = params or {}
+    if path == "/sets":
+        sets = {}
+        for c in DB:
+            s = c["set"]
+            sets[s["id"]] = s
+        return Resp({"data": list(sets.values())})
+    q = params.get("q", "")
+    if params.get("select") == "name" and not q:
+        page = int(params.get("page", 1))
+        names = [{"name": c["name"]} for c in DB]
+        return Resp({"data": names if page == 1 else [], "totalCount": len(names)})
+    import re as _re
+    out = []
+    exact = _re.findall(r'!name:"([^"]+)"', q)
+    if exact:
+        out = [c for c in DB if c["name"].lower() in [e.lower() for e in exact]]
+    elif q.startswith("name:") and params.get("select") == "name":
+        t = q[5:].strip('"*').lower()
+        out = [c for c in DB if c["name"].lower().startswith(t)]
+    elif "number:" in q:
+        assert "(" not in q and "printedTotal" not in q, q      # only the simple form the API accepts
+        nums = _re.findall(r'number:([A-Za-z0-9]+)', q)
+        out = [c for c in DB if c["number"].upper() in nums]
+    elif "id:" in q:
+        ids = _re.findall(r'id:"([^"]+)"', q)
+        out = [c for c in DB if c["id"] in ids]
+    elif q.startswith("name:"):
+        t = q[5:].strip('"*').lower()
+        out = [c for c in DB if t in c["name"].lower()]
+    if params.get("select") == "name":
+        out = [{"name": c["name"]} for c in out]
+    return Resp({"data": out, "totalCount": len(out)})
+
+
+# official pictures: each card gets its own random artwork, so the art comparison can be tested
+RNG = np.random.default_rng(7)
+IMAGES = {}
+for c in DB:
+    img = np.full((app.CARD_H, app.CARD_W, 3), 200, np.uint8)
+    for _ in range(25):
+        x, y = int(RNG.integers(0, app.CARD_W)), int(RNG.integers(80, 460))
+        col = tuple(int(v) for v in RNG.integers(0, 255, 3))
+        cv2.circle(img, (x, y), int(RNG.integers(20, 90)), col, -1)
+    IMAGES[c["images"]["small"]] = img
+
+
+def fake_fetch(url):
+    img = IMAGES.get(url)
+    if img is None:
+        return None
+    ok, buf = cv2.imencode(".jpg", cv2.resize(img, (245, 342)))
+    return buf.tobytes()
+
+
+REAL_CARD_API = app.card_api
+app.card_api = fake_api
+app.fetch_bytes = fake_fetch
+
+# ------------------------------------------------------------------ fake OCR
+OCR = {"title": [], "number": []}
+
+
+def fake_engine(img):
+    h, w = img.shape[:2]
+    lines = OCR["number"] if w / h > 7 else OCR["title"]
+    res = []
+    for i, (text, conf) in enumerate(lines):
+        y = 10 + 40 * i
+        res.append([[[0, y], [100, y], [100, y + 30], [0, y + 30]], text, conf])
+    return res, 0.01
+
+
+app._OCR["engine"] = fake_engine
+app.OCR_READY.set()
+
+# ------------------------------------------------------------------ tests: data layer
+p = app._parse_card(DB[0])
+check("parse name/set/number", (p["name"], p["set"], p["number"], p["set_code"], p["set_total"]) ==
+      ("Pikachu", "151", "25", "MEW", 165))
+check("parse prices", p["prices"] == {"normal": 0.5, "reverseHolofoil": 1.5}, p["prices"])
+check("parse price date", p["price_date"] == "2026/10/15")
+check("finishes from prices", app.card_finishes(p) == ["normal", "reverseHolofoil"])
+check("finishes default when no prices", app.card_finishes(app._parse_card(DB[5])) == app.BASIC_FINISHES)
+check("finish labels", app.finish_label("reverseHolofoil") == "Reverse holo" and
+      app.finish_key("Reverse holo") == "reverseHolofoil" and app.finish_label("weirdFinishType") == "Weird finish type")
+c = app.apply_finish(dict(p), "reverseHolofoil")
+check("apply finish price", c["price"] == 1.5)
+c["custom_price"] = 9.0
+check("custom price wins", app.apply_finish(c, "normal")["price"] == 9.0)
+
+check("norm_number", [app.norm_number(x) for x in ("025", "TG05", "sv001", "58a")] == ["25", "TG5", "SV1", "58A"])
+check("typed 025/165", app.parse_typed_number("025/165") == ("025", "165", None))
+check("typed SVI 25", app.parse_typed_number("SVI 25") == ("25", None, "SVI"))
+check("typed name is not a number", app.parse_typed_number("Pikachu ex") is None)
+
+sets = app.SetCatalog(Path(tempfile.mkdtemp()) / "sets.json")
+sets._run()
+check("set catalog", sets.ready and sets.known_code("MEW") and sets.known_total(198))
+
+g = app.parse_number(["Illus. Atsuko Nishida", "O25/I65 ●"], sets)
+check("number with misread O and I", g and g[0]["number"] == "025" and g[0]["total"] == "165", g)
+g = app.parse_number(["G SVI EN 062/198"], sets)
+check("number with set code", g and g[0]["code"] == "SVI" and g[0]["total"] == "198", g)
+g = app.parse_number(["TG05/TG30"], sets)
+check("trainer gallery number", g and g[0]["number"] == "TG05", g)
+g = app.parse_number(["SWSH123"], sets)
+check("promo number", g and g[0]["number"] == "SWSH123" and g[0]["total"] is None, g)
+check("no number in plain text", app.parse_number(["Illus. Ken Sugimori"], sets) == [])
+
+m = app._parse_card(DB[0])
+check("number fit full", app.number_fit(m, [{"number": "025", "total": "165", "code": None}]) == app.NUMBER_BONUS_FULL)
+check("number fit part", app.number_fit(m, [{"number": "25", "total": "999", "code": None}]) == app.NUMBER_BONUS_PART)
+check("number fit none", app.number_fit(m, [{"number": "26", "total": "200", "code": None}]) == 0.0)
+
+check("title variants drop HP and BASIC", "Pikachu" in app.title_variants("BASIC Pikachu HP 60"),
+      app.title_variants("BASIC Pikachu HP 60"))
+check("evolves-from line skipped", app.title_variants("Evolves from Pikachu") == [])
+
+cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
+cat._run()
+check("name catalog downloads", cat.ready and len(cat.entries) == 4)
+check("name rank", cat.rank([("Pikachu", 0.9)])[0][0] == "Pikachu")
+check("name suggest", cat.suggest("pika")[0] == "Pikachu")
+
+# ------------------------------------------------------------------ tests: recognition
+photo = IMAGES["img://sv3pt5-25"].copy()
+OCR["title"] = [("BASIC Pikachu HP 60", 0.95)]
+OCR["number"] = [("Illus. Someone", 0.9), ("025/165", 0.9)]
+events = []
+res = app.recognize([photo], cat, emit=lambda k, v: events.append((k, v)), sets=sets)
+check("recognize finds printings", res["matches"] and res["matches"][0]["sid"] == "sv3pt5-25",
+      [(x["sid"], x["final"], x["detail"]) for x in res["matches"] or []])
+check("recognize confirmed by number", res["confirmed"] == "sv3pt5-25")
+check("recognize emits names then art", [k for k, _ in events][-1] == "art" and events[0][0] == "names")
+check("batch confident", app.batch_confident(res))
+
+photo = IMAGES["img://base1-58"].copy()
+OCR["title"] = [("Pikaxhu", 0.6)]
+OCR["number"] = [("58/102", 0.8)]
+res = app.recognize([photo], cat, sets=sets)
+check("misread name still right printing", res["matches"][0]["sid"] == "base1-58",
+      [(x["sid"], x["final"]) for x in res["matches"]])
+
+photo = IMAGES["img://sv1-63"].copy()
+OCR["title"] = []
+OCR["number"] = [("063/198", 0.9)]
+res = app.recognize([photo], cat, sets=sets)
+check("number only finds the card", res["matches"] and res["matches"][0]["name"] == "Raichu", res.get("note"))
+
+OCR["title"], OCR["number"] = [], []
+res = app.recognize([photo], cat, sets=sets)
+check("nothing read gives a note", not res["matches"] and "Couldn't read" in res["note"])
+
+dbg = Path(tempfile.mkdtemp())
+OCR["title"] = [("Pikachu", 0.9)]
+OCR["number"] = [("025/165", 0.9)]
+app.recognize([IMAGES["img://sv3pt5-25"].copy()], cat, debug_dir=dbg, sets=sets)
+run = next(dbg.iterdir())
+check("debug files", (run / "result.txt").exists() and (run / "crop_title.jpg").exists()
+      and (run / "crop_number.jpg").exists() and (run / "crop_art.jpg").exists())
+
+check("search by name", len(app.search_by_name("Pikachu")) == 3)
+check("cards by number with code", [x["sid"] for x in app.cards_by_number("62", None, "SVI")] == ["sv1-62"])
+FLAKY = {"n": 0}
+real_once = app._card_api_once
+
+
+def flaky_once(path, params, timeout):
+    FLAKY["n"] += 1
+    if FLAKY["n"] == 1:
+        return Resp({}, 500)
+    return fake_api(path, params, timeout)
+
+
+app._card_api_once = flaky_once
+check("server error is retried once", REAL_CARD_API("/sets").status_code == 200 and FLAKY["n"] == 2)
+app._card_api_once = real_once
+app.card_api = fake_api
+check("cards by ids", {x["sid"] for x in app.cards_by_ids(["sv1-62", "base1-58"])} == {"sv1-62", "base1-58"})
+
+# ------------------------------------------------------------------ tests: lists, export, import, prices
+cards = []
+for cid, fin, q in (("sv3pt5-25", "reverseHolofoil", 2), ("sv1-200", "normal", 4), ("sve-4", "normal", 10)):
+    cc = app._parse_card(next(x for x in DB if x["id"] == cid))
+    app.apply_finish(cc, fin)
+    cc.update(qty=q, id=cid, scanned_at=time.time())
+    cards.append(cc)
+check("filter by type", [x["name"] for x in app.get_view(cards, "Name: A to Z", "Trainer", "All")] == ["Professor's Research"])
+check("filter by energy", [x["name"] for x in app.get_view(cards, "Name: A to Z", "All", "Lightning")] == ["Pikachu"])
+lines, missing = app.site_text_lines(cards)
+check("live list sections", lines[0] == "Pokémon: 2" and "2 Pikachu MEW 25" in lines and "Trainer: 4" in lines
+      and lines[-1] == "Total Cards: 16", lines)
+back = app.parse_decklist("\n".join(lines))
+check("live list round trip", [(e["qty"], e["name"], e["set"], e["number"]) for e in back] ==
+      [(2, "Pikachu", "MEW", "25"), (4, "Professor's Research", "SVI", "189"), (10, "Basic Lightning Energy", "SVE", "4")], back)
+tmp = Path(tempfile.mkdtemp())
+app.write_site_csv(tmp / "x.csv", cards)
+back = app.parse_decklist((tmp / "x.csv").read_text(encoding="utf-8"))
+check("csv round trip", [(e["qty"], e["name"]) for e in back] == [(2, "Pikachu"), (4, "Professor's Research"),
+                                                                   (10, "Basic Lightning Energy")], back)
+app.write_export(tmp / "a.txt", cards, ["h"], show_prices=False)
+txt = (tmp / "a.txt").read_text(encoding="utf-8")
+check("export without prices", "Reverse holo" in txt and "$" not in txt and "25/165" in txt)
+app.write_export(tmp / "b.txt", cards, ["h"], show_prices=True)
+check("export with prices", "$1.50" in (tmp / "b.txt").read_text(encoding="utf-8"))
+cmp_ = app.compare_decklist(app.parse_decklist("4 Pikachu MEW 25\n4 Raichu"), cards)
+check("compare", cmp_["have"] == 2 and cmp_["short"] == 6)
+recs = app.cards_by_ids([x["sid"] for x in cards])
+recs[0]["prices"]["reverseHolofoil"] = 2.5
+upd = app.apply_price_update(cards, recs, now=1.0)
+check("price update", cards[0]["price"] == 2.5 and cards[0]["price_added"] == 1.5 and upd["missing"] == 0)
+st = app.deck_stats(cards)
+check("deck stats", st["supertypes"] == {"Pokémon": 2, "Trainer": 4, "Energy": 10} and st["types"]["Lightning"] == 2
+      and st["trainer_kinds"] == {"Supporter": 4})
+d2 = app.load_cards(tmp / "missing.json")
+check("load missing deck", d2 == [])
+(tmp / "old.json").write_text(json.dumps([{"name": "X", "price": 1}]), encoding="utf-8")
+d3 = app.load_cards(tmp / "old.json")
+check("load fills defaults", d3[0]["finish"] == "normal" and d3[0]["prices"] == {} and d3[0]["types"] == [])
+
+# ------------------------------------------------------------------ tests: windows (fake screen)
+app.CameraStream = type("Cam", (), {"__init__": lambda self, *a, **k: setattr(self, "state", "none"),
+                                    "stop": lambda self: None, "send": lambda self, *a: None,
+                                    "latest": lambda self: (None, 0), "index": 0})
+root = app.tk.Tk()
+a = app.ScannerApp(root)
+check("app starts with prices off", a.prices_on is False)
+check("price columns hidden", "each" not in a.tree._opts.get("displaycolumns", ["each"]))
+a.catalog, a.sets = cat, sets
+OCR["title"] = [("Pikachu", 0.9)]
+OCR["number"] = [("025/165", 0.9)]
+evs = []
+res = app.recognize([IMAGES["img://sv3pt5-25"].copy()], cat, emit=lambda k, v: evs.append((k, v)), sets=sets)
+dlg = app.AddCardDialog(root, [IMAGES["img://sv3pt5-25"].copy()], cat, "reverseHolofoil", replay=evs)
+dlg._replay(evs)
+check("dialog shows printings", dlg.matches and dlg.cands_are_prints and dlg.tree.selection() == ("0",))
+check("dialog offers finishes", dlg.finish_var.get() == "Reverse holo", dlg.finish_var.get())
+dlg.add()
+check("dialog result", dlg.result and dlg.result["finish"] == "reverseHolofoil" and dlg.result["qty"] == 1
+      and dlg.result["sid"] == "sv3pt5-25" and "final" not in dlg.result)
+card = dlg.result
+card.update(id="x1", scanned_at=time.time(), price_added=card["price"], image="")
+a.add_to_collection(card)
+a.add_to_collection(dict(card, qty=2, id="x2"))
+check("same printing adds up", len(a.cards) == 1 and a.cards[0]["qty"] == 3)
+a.refresh_table()
+a.tree.selection_set(a.cards[0]["id"])
+a.flip_selected()
+check("change finish cycles", a.cards[0]["finish"] == "normal", a.cards[0]["finish"])
+
+dlg2 = app.AddCardDialog(root, [], cat, "normal")
+dlg2.name_var.set("025/165")
+dlg2.search()
+dlg2._on_number(dlg2._job, True, app.cards_by_number("025", "165"), "025", "165", None, None)
+check("typed number finds card", dlg2.matches and dlg2.matches[0]["sid"] == "sv3pt5-25")
+dlg2._on_printings(dlg2._job, True, app.search_by_name("Pikachu"))
+check("load printings by name", len(dlg2.matches) == 3)
+
+a.set_option("prices_on", True)
+check("prices can be turned on", a.prices_on and "each" in a.tree._opts["displaycolumns"])
+dlg3 = app.AddCardDialog(root, [], cat, "normal", show_prices=True)
+dlg3._fill_printings(app.search_by_name("Pikachu"))
+check("dialog price column", any("$" in str(v.get("values")) for v in dlg3.tree._rows.values()))
+a.set_option("prices_on", False)
+
+for cls in (app.SettingsWindow, app.StatsWindow, app.PricesWindow, app.RecentWindow, app.ImportWindow):
+    cls(root, a)
+check("windows build", True)
+pw = app.PricesWindow(root, a)
+pw.start()
+check("price refresh blocked when off", "turned off" in pw.prog.get())
+iw = app.ImportWindow(root, a)
+iw.text.get = lambda *x: "4 Pikachu MEW 25\n2 Raichu SVI 63"
+iw.compare()
+check("import compare runs", iw.cmp["need"] == 6)
+a.show_find(dict(a.cards[0]))
+check("find runs", True)
+a.export_view
+a.on_close()
+print(f"All {len(PASSED)} checks passed.")

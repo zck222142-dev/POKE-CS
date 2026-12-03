@@ -1,0 +1,5 @@
+opencv-python
+requests
+pillow
+rapidocr_onnxruntime
+cryptography
