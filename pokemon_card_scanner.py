@@ -3036,9 +3036,14 @@ function say(t, cls){ msg.textContent = t; msg.className = cls || ""; }
 function setPill(t, cls){ pill.textContent = t; pill.className = cls || ""; guide.style.borderColor = cls === "good" ? "#38d996" : cls === "warn" ? "#ffb547" : "#e1e1e1"; }
 
 let busy = false;            // a card is waiting for your OK on the computer
+function showThumb(thumb){   // always a small picture: big ones fill up the phone's memory
+  const img = $("sent");
+  if(img.dataset.url){ URL.revokeObjectURL(img.dataset.url); delete img.dataset.url; }
+  if(thumb){ img.src = thumb; img.style.display = "block"; } else { img.removeAttribute("src"); img.style.display = "none"; }
+}
 async function upload(blob, live, thumb){
   busy = true;
-  if(thumb){ $("sent").src = thumb; $("sent").style.display = "block"; }
+  showThumb(thumb);
   say("Sending...");
   try{
     const r = await fetch(base + "upload?live=" + (live ? 1 : 0), {method: "POST", body: blob});
@@ -3060,7 +3065,16 @@ async function poll(id){
   done();
 }
 function done(){ busy = false; waitGone = auto; goneCount = 0; still = 0; }
-function fileSend(f){ if(f){ upload(f, false, URL.createObjectURL(f)); } }
+async function smallThumb(file){        // a 240-pixel preview of a photo, without decoding it at full size if possible
+  try{
+    const bmp = await createImageBitmap(file, {resizeWidth: 240, resizeQuality: "low"});
+    const c = document.createElement("canvas"); c.width = bmp.width; c.height = bmp.height;
+    c.getContext("2d").drawImage(bmp, 0, 0); if(bmp.close) bmp.close();
+    const url = c.toDataURL("image/jpeg", 0.6); c.width = c.height = 0;
+    return url;
+  }catch(e){ return null; }
+}
+async function fileSend(f){ if(f){ upload(f, false, await smallThumb(f)); } }
 for(const id of ["cam", "pick"]) $(id).addEventListener("change", e => { fileSend(e.target.files[0]); e.target.value = ""; });
 
 // ---------------- live camera: watches for a sharp, still card, then sends one frame
@@ -3093,10 +3107,14 @@ function analyze(a){
 }
 function diff(a, b){ let s = 0; for(let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; }
 
-function grab(){ // full-resolution frame -> jpeg
-  const c = document.createElement("canvas"); c.width = video.videoWidth; c.height = video.videoHeight;
-  c.getContext("2d").drawImage(video, 0, 0);
-  return new Promise(res => c.toBlob(b => res({blob: b, thumb: c.toDataURL("image/jpeg", 0.3)}), "image/jpeg", 0.92));
+const big = document.createElement("canvas"), tiny = document.createElement("canvas");
+function grab(){ // full-resolution frame -> jpeg (one canvas, reused for every card)
+  big.width = video.videoWidth; big.height = video.videoHeight;
+  big.getContext("2d").drawImage(video, 0, 0);
+  tiny.width = 240; tiny.height = Math.round(240 * big.height / Math.max(1, big.width));
+  tiny.getContext("2d").drawImage(big, 0, 0, tiny.width, tiny.height);
+  const thumb = tiny.toDataURL("image/jpeg", 0.6);
+  return new Promise(res => big.toBlob(b => res({blob: b, thumb: thumb}), "image/jpeg", 0.92));
 }
 async function sendNow(){
   if(busy) return;
@@ -3151,6 +3169,24 @@ function tick(){
   if(still >= 6){ still = 0; setPill("Captured!", "good"); sendNow(); }
 }
 
+let timer = null, stream = null;
+function stopCamera(){
+  if(timer){ clearInterval(timer); timer = null; }
+  if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  video.srcObject = null;
+}
+document.addEventListener("visibilitychange", () => {
+  if(document.hidden){
+    if(timer){ clearInterval(timer); timer = null; }        // no work while the screen is off
+    return;
+  }
+  try{ if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {}); }catch(e){}
+  const live = stream && stream.getVideoTracks().some(t => t.readyState === "live");
+  if(!live){ stopCamera(); startCamera(); }                 // the phone stopped the camera: open it again
+  else if(!timer){ prev = null; still = 0; timer = setInterval(tick, 110); video.play().catch(() => {}); }
+});
+window.addEventListener("pagehide", stopCamera);
+
 async function startCamera(){
   if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
     $("intro").textContent = "Live camera needs the secure link, so use the photo buttons below.";
@@ -3159,13 +3195,12 @@ async function startCamera(){
   try{
     const s = await navigator.mediaDevices.getUserMedia({audio: false, video: {
       facingMode: {ideal: "environment"}, width: {ideal: 1920}, height: {ideal: 1080}}});
-    video.srcObject = s; await video.play();
+    stream = s; video.srcObject = s; await video.play();
     $("stage").style.display = "block"; $("now").style.display = "block"; $("autorow").style.display = "flex";
     applyAuto();
     try{ const t = s.getVideoTracks()[0]; t.applyConstraints({advanced: [{focusMode: "continuous"}]}).catch(() => {}); }catch(e){}
     try{ if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {}); }catch(e){}
-    setInterval(tick, 110);
-    document.addEventListener("visibilitychange", () => { if(!document.hidden && navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {}); });
+    if(!timer) timer = setInterval(tick, 110);
   }catch(e){
     $("intro").textContent = "Couldn't open the camera (" + (e.name || "error") + "). Allow camera access for this page, or use the photo buttons below.";
   }
