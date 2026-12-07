@@ -194,6 +194,9 @@ check("no number in plain text", app.parse_number(["Illus. Ken Sugimori"], sets)
 m = app._parse_card(DB[0])
 check("number fit full", app.number_fit(m, [{"number": "025", "total": "165", "code": None}]) == app.NUMBER_BONUS_FULL)
 check("number fit part", app.number_fit(m, [{"number": "25", "total": "999", "code": None}]) == app.NUMBER_BONUS_PART)
+en = app._parse_card(DB[5])
+check("wrong card type penalised", app.score_printing(en, {en["name"]: 0.77}, [], "pokemon", 0.25)[0] <
+      app.score_printing(en, {en["name"]: 0.77}, [], "energy", 0.25)[0] - 0.1)
 check("number fit none", app.number_fit(m, [{"number": "26", "total": "200", "code": None}]) == 0.0)
 
 check("title variants drop HP and BASIC", "Pikachu" in app.title_variants("BASIC Pikachu HP 60"),
@@ -208,6 +211,8 @@ check("NP (holo misread of HP) dropped", "Okidogi" in app.title_variants("BASIC 
 check("STAGE label misread dropped", "Pupitar" in app.title_variants("STAGG1 Pupitar"))
 check("clean reads looked up first", app.lookup_texts([("volvesfromLarvitar", 0.96), ("STAGG1 Pupitar", 0.87),
                                                          ("Pupitar", 0.87)])[0] == "Pupitar")
+check("label-only line is not a name", app.title_variants("BASIC") == [] and app.title_variants("STAGE 1") == []
+      and app.title_variants("BASlC") == [])
 check("copyright line skipped", app.title_variants("G2025 PokemonNintendoCreaturesGAME FREAx") == [])
 
 cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")

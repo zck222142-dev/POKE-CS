@@ -1865,6 +1865,7 @@ MODE_SUPERTYPE = {"pokemon": "Pokémon", "trainer": "Trainer", "energy": "Energy
 # Where things are on a straightened card, as fractions (left, top, right, bottom). These are FIRST
 # GUESSES: tune them from real photos with the crop_*.jpg pictures that 'Save diagnostic pictures'
 # writes. Pokémon names sit top-left with HP top-right; Trainer and Energy names can sit lower.
+TITLE_WIDE_BOX = (0.02, 0.0, 0.98, 0.20)     # tried when the normal strip gives nothing (older layouts)
 TITLE_BOXES = {"pokemon": (0.03, 0.015, 0.80, 0.12),
                "trainer": (0.03, 0.02, 0.97, 0.20),
                "energy": (0.03, 0.02, 0.97, 0.20)}
@@ -1888,8 +1889,10 @@ def title_variants(text):
     t = _HP_RE.sub(" ", text)
     t = re.sub(r"\b\d+\b", " ", t)          # stray numbers (HP without its letters, stage numbers)
     t = clean_read(t)
-    out = [t] if len(norm(t)) >= 3 else []
     words = [w for w in t.split() if norm(w) not in TITLE_JUNK and not _looks_like_label(w)]
+    if not words:          # only a label like BASIC or STAGE 1: never a name ("Basic" matched Basic Energy)
+        return []
+    out = [t] if len(norm(t)) >= 3 else []
     # the small BASIC / STAGE label is often misread ("ASIS", "BAS1C"): when a line starts with a
     # short ALL-CAPS word followed by an ordinary name, also try the line without it
     if len(words) >= 2 and words[0].isupper() and 2 <= len(words[0]) <= 7 and not words[1].isupper():
@@ -1902,18 +1905,19 @@ def title_variants(text):
 
 def _looks_like_label(word):
     """A misread BASIC, STAGE or TRAINER label (all capitals, close in spelling)."""
-    if not word.isupper() or len(word) < 3:
-        return False
+    letters = [ch for ch in word if ch.isalpha()]
+    if len(word) < 3 or not letters or sum(ch.isupper() for ch in letters) < 0.7 * len(letters):
+        return False         # labels are printed in capitals (a misread may slip in one small letter)
     w = norm(word)
     return any(similarity(w, lab) >= 0.6 for lab in ("basic", "stage", "trainer", "supporter"))
 
 
 def read_title_reads(card, mode, catalog=None, treatments=("plain", "contrast", "inverted"),
-                     deadline=None):
+                     deadline=None, box=None):
     """[(text, confidence)] possible names read from the top of one picture, cheapest first."""
     if not ocr_available() or card is None:
         return []
-    imgs = _treatments(_prep_strip(card, TITLE_BOXES.get(mode, TITLE_BOXES["pokemon"]), 2.0))
+    imgs = _treatments(_prep_strip(card, box or TITLE_BOXES.get(mode, TITLE_BOXES["pokemon"]), 2.0))
     reads = []
     for t in treatments:
         for text, conf in ocr_lines(imgs[t]):
@@ -1940,6 +1944,8 @@ def read_name_reads(prepared, catalog, mode="pokemon"):
                 break
         if time.time() > deadline:
             break
+    if prepared and not reads:            # older layouts: look at the whole top of the card
+        reads += read_title_reads(prepared[0], mode, catalog, ("plain", "contrast"), box=TITLE_WIDE_BOX)
     if prepared and (not reads or max(c for _, c in reads) < 0.5):
         reads += read_title_reads(cv2.rotate(prepared[0], cv2.ROTATE_180), mode, catalog,
                                   ("plain", "contrast"))          # upside down?
@@ -2054,6 +2060,8 @@ def score_printing(m, name_scores, guesses, mode, art=None, art_stage=False):
     base += hit
     if MODE_SUPERTYPE.get(mode) == m.get("supertype"):
         base += 0.03
+    elif m.get("supertype") and name_s < 0.9:
+        base -= 0.08       # e.g. an Energy card while scanning in Pokémon mode, on a weak name match
     detail = (f"name {int(round(name_s * 100))}  art " + (f"{int(round(art * 100))}" if art is not None else "-")
               + ("  no.ok" if hit >= NUMBER_BONUS_FULL else ""))
     return min(1.0, base), detail, hit
