@@ -195,6 +195,23 @@ g = app.parse_number(["eat ★ 33/1240"], sets)
 check("rarity symbol read as extra digit", g and g[0]["total"] == "124", g)
 g = app.parse_number(["x 63/1980"], sets)
 check("extra digit dropped, real total kept", g and g[0]["total"] == "198", g)
+class CodeSets:
+    ready = True
+    codes = {"SCR": {}, "RS": {}, "PRE": {}}
+
+    @staticmethod
+    def known_code(c):
+        return c in ("SCR", "RS", "PRE")
+
+    @staticmethod
+    def known_total(t):
+        return int(t) in (142, 109, 131)
+
+
+g = app.parse_number(["llusAmelicart This Rotom has possessed", "H SCREN mow down grass",
+                      "008/1420 aroundwithpride atits"], CodeSets())
+check("set code stuck to EN, not letters from a word", g and g[0]["code"] == "SCR" and g[0]["total"] == "142", g)
+check("PREEN read as PRE", app.parse_number(["H PREEN 016/131"], CodeSets())[0]["code"] == "PRE")
 check("no number in plain text", app.parse_number(["Illus. Ken Sugimori"], sets) == [])
 
 m = app._parse_card(DB[0])
@@ -453,6 +470,18 @@ for bg in ((40, 55, 80), (225, 225, 228)):
     check(f"batch finds 6 cards on table {bg}", len(qs) == 6 and
           all(120000 < cv2.contourArea(q.astype("float32")) < 165000 for q in qs),
           [int(cv2.contourArea(q.astype("float32"))) for q in qs])
+# batch: four cards lying against each other in a square (they merge into blobs)
+touch = np.full((1280, 720, 3), (45, 58, 75), np.uint8)
+cv2.randn(touch, (45, 58, 75), (12, 12, 12))
+for i, (x, y) in enumerate(((70, 170), (400, 170), (70, 600), (400, 600))):
+    cd = np.full((430, 308, 3), (60, 205, 235) if i in (0, 3) else (200, 200, 205), np.uint8)
+    cd[16:414, 14:294] = (60 + 40 * i, 150, 200 - 30 * i)
+    touch[y:y + 430, x:x + 308] = cd
+    cv2.line(touch, (x, y + 429), (x + 307, y + 429), (35, 40, 50), 2)      # a thin shadow between rows
+qs = app.find_cards(touch)
+check("batch finds 4 touching cards", len(qs) == 4 and
+      all(105000 < cv2.contourArea(q.astype("float32")) < 160000 for q in qs),
+      [q.astype(int).tolist() for q in qs])
 check("clear name asked alone", app.lookup_names([("Bronzor", 0.99), ("Bronzong", 0.79)]) == ["Bronzor"])
 check("tied names asked together", app.lookup_names([("Nidoran ♂", 0.97), ("Nidoran ♀", 0.97), ("Nidorino", 0.7)])
       == ["Nidoran ♂", "Nidoran ♀"])

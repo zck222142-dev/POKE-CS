@@ -1678,6 +1678,11 @@ def refine_quad(frame, quad):
         return quad
     if np.linalg.norm(q.mean(axis=0) - np.asarray(quad).mean(axis=0)) > 0.12 * max(bw, bh):
         return quad
+    # only small corrections: with cards close together the second look can reach into the
+    # neighbouring card, so no corner may move more than 5% of the card's size
+    moved = np.linalg.norm(order_quad(q) - order_quad(np.asarray(quad, dtype="float32")), axis=1).max()
+    if moved > 0.05 * max(bw, bh):
+        return quad
     return q
 
 
@@ -1699,6 +1704,9 @@ def find_cards(frame, max_cards=24):
         q = _fit_quad(c, 0.004 * sw * sh, 0.6 * sw * sh)      # card-shaped, square-ish, filled
         if q is not None:
             best.append((prio, cv2.contourArea(q.astype("float32")), q))
+            return
+        for part in _split_touching(c, 0.004 * sw * sh, 0.6 * sw * sh, g):   # cards lying against each other
+            best.append((prio, cv2.contourArea(part.astype("float32")), part))
 
     for lo, hi, close in ((30, 90, 5), (10, 45, 5), (20, 60, 11)):
         edges = cv2.Canny(g, lo, hi)
@@ -1714,6 +1722,16 @@ def find_cards(frame, max_cards=24):
     if not best:
         return []
     med = float(np.median([a for _, a, _ in best]))
+    grown = []
+    for prio, a, q in best:      # a card-shaped outline 4 times the usual size: 4 cards in a square
+        if 3.2 * med <= a <= 4.8 * med:
+            for half in _split_quad(q, 2, g):
+                grown += [(prio + 1, a / 4, piece) for piece in _split_quad(half, 2, g)]
+        elif 1.6 * med <= a <= 2.4 * med and len(best) > 2:    # 2 cards side by side, looking card-shaped
+            pieces = _split_quad(q, 2, g)
+            if all(_card_ratio_ok(piece) for piece in pieces):
+                grown += [(prio + 1, a / 2, piece) for piece in pieces]
+    best += grown
     best = [t for t in best if 0.55 * med <= t[1] <= 1.8 * med]   # cards are all the same size
     best.sort(key=lambda t: (t[0], -t[1]))
     kept = []
@@ -1737,6 +1755,76 @@ def find_cards(frame, max_cards=24):
     rows.append(cur)
     ordered = [q for r in rows for q in sorted(r, key=lambda x: x.mean(axis=0)[0])]
     return [refine_quad(frame, portrait_quad(q / scale)) for q in ordered]
+
+
+def _card_ratio_ok(q):
+    wd = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
+    ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
+    return wd > 0 and ht > 0 and abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) <= 0.14
+
+
+def _cut_points(q, k, gray, wide):
+    """Where to cut a k-card blob: near each even split, on the darkest line across it (the thin
+    strip of table or shadow between two cards). Returns fractions along the long side."""
+    even = [i / k for i in range(k + 1)]
+    if gray is None:
+        return even
+    a, b, c, d = q
+    long_len = int(max(np.linalg.norm(b - a), np.linalg.norm(c - d)) if wide else
+                   max(np.linalg.norm(d - a), np.linalg.norm(c - b)))
+    short_len = int(max(np.linalg.norm(d - a), np.linalg.norm(c - b)) if wide else
+                    max(np.linalg.norm(b - a), np.linalg.norm(c - d)))
+    if long_len < 20 or short_len < 10:
+        return even
+    # straighten the blob so the long side runs down the picture
+    src = np.array([a, d, c, b] if wide else [a, b, c, d], dtype="float32")
+    dst = np.array([[0, 0], [short_len - 1, 0], [short_len - 1, long_len - 1], [0, long_len - 1]], dtype="float32")
+    strip = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(src, dst), (short_len, long_len))
+    prof = strip[:, int(short_len * 0.1):max(int(short_len * 0.9), int(short_len * 0.1) + 1)].mean(axis=1)
+    prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")
+    cuts = [0.0]
+    for i in range(1, k):
+        mid = int(long_len * i / k)
+        win = max(3, int(long_len * 0.12 / k))
+        lo, hi = max(1, mid - win), min(long_len - 1, mid + win)
+        cuts.append((lo + int(np.argmin(prof[lo:hi]))) / float(long_len))
+    return cuts + [1.0]
+
+
+def _split_quad(q, k, gray=None):
+    """Cut a 4-corner outline into k pieces across its longer side (at the gaps, when the
+    picture is given; otherwise evenly)."""
+    q = order_quad(q)
+    a, b, c, d = q                       # top-left, top-right, bottom-right, bottom-left
+    wide = np.linalg.norm(b - a) + np.linalg.norm(c - d) >= np.linalg.norm(d - a) + np.linalg.norm(c - b)
+    t = _cut_points(q, k, gray, wide)
+    if wide:                                                     # wider than tall: cut left to right
+        tops = [a + (b - a) * f for f in t]
+        bots = [d + (c - d) * f for f in t]
+        return [order_quad([tops[i], tops[i + 1], bots[i + 1], bots[i]]) for i in range(k)]
+    lefts = [a + (d - a) * f for f in t]                         # taller than wide: cut top to bottom
+    rights = [b + (c - b) * f for f in t]
+    return [order_quad([lefts[i], rights[i], rights[i + 1], lefts[i + 1]]) for i in range(k)]
+
+
+def _split_touching(c, min_area, max_area, gray=None):
+    """A blob that is 2 or 3 cards lying end to end (they touch, so they merge into one shape):
+    if its outline is a well-filled rectangle 2 or 3 times as long as a card, cut it up."""
+    area = cv2.contourArea(c)
+    if area < 2 * min_area or area > 3 * max_area:
+        return []
+    hull = cv2.convexHull(c)
+    rect = cv2.minAreaRect(hull)
+    rw, rh = rect[1]
+    if rw <= 0 or rh <= 0 or area / (rw * rh) < 0.85:
+        return []
+    ratio = min(rw, rh) / max(rw, rh)
+    for k in (2, 3):
+        if abs(ratio - CARD_RATIO / k) <= 0.06 / k:
+            pieces = _split_quad(order_quad(cv2.boxPoints(rect)), k, gray)
+            if all(_card_ratio_ok(piece) for piece in pieces):
+                return pieces
+    return []
 
 
 def warp_card(frame, quad):
@@ -2059,7 +2147,16 @@ def parse_number(texts, sets=None):
         for pre, digits in PROMO_RE.findall(t):
             out.append({"number": pre + _fix_digits(digits), "total": None, "code": None})
     if sets is not None and getattr(sets, "ready", False):
-        code = next((tok for tok in re.findall(r"[A-Z][A-Z0-9]{1,4}", t) if sets.known_code(tok)), None)
+        # only words really printed in capitals (not "RS" out of an ordinary word), and the code
+        # may be stuck to the language mark: "SCREN" is SCR + EN
+        code = None
+        for tok in re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{1,6}(?![A-Za-z0-9])", " ".join(texts)):
+            for v in (tok, tok[:-2] if len(tok) > 3 and tok.endswith("EN") else ""):
+                if v and sets.known_code(v):
+                    code = v
+                    break
+            if code:
+                break
         if code:
             for g in out:
                 g["code"] = code
