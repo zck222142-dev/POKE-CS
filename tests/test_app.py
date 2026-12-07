@@ -57,6 +57,8 @@ DB = [
     make_card("sv1-63", "Raichu", "63", "sv1", "Scarlet & Violet", "SVI", 198, {"holofoil": 0.8}),
     make_card("sv1-200", "Professor's Research", "189", "sv1", "Scarlet & Violet", "SVI", 198, {"normal": 0.2},
               supertype="Trainer", types=(), subtypes=("Supporter",)),
+    make_card("bw9-40", "Nidoran ♀", "40", "bw9", "Plasma Freeze", "PLF", 116, {"normal": 0.3}, types=("Psychic",)),
+    make_card("bw9-43", "Nidoran ♂", "43", "bw9", "Plasma Freeze", "PLF", 116, {"normal": 0.3}, types=("Psychic",)),
     make_card("sve-4", "Basic Lightning Energy", "4", "sve", "SV Energies", "SVE", 8, None,
               supertype="Energy", types=(), subtypes=("Basic",)),
 ]
@@ -96,8 +98,8 @@ def fake_api(path, params=None, timeout=20):
     import re as _re
     out = []
     exact = _re.findall(r'!name:"([^"]+)"', q)
-    if exact:
-        out = [c for c in DB if c["name"].lower() in [e.lower() for e in exact]]
+    if exact:      # like the real database: an exact search with a ♀ sign finds nothing
+        out = [c for c in DB if c["name"].lower() in [e.lower() for e in exact] and "♀" not in c["name"]]
     elif q.startswith("name:") and params.get("select") == "name":
         t = q[5:].strip('"*').lower()
         out = [c for c in DB if c["name"].lower().startswith(t)]
@@ -164,7 +166,7 @@ check("parse name/set/number", (p["name"], p["set"], p["number"], p["set_code"],
 check("parse prices", p["prices"] == {"normal": 0.5, "reverseHolofoil": 1.5}, p["prices"])
 check("parse price date", p["price_date"] == "2026/10/15")
 check("finishes from prices", app.card_finishes(p) == ["normal", "reverseHolofoil"])
-check("finishes default when no prices", app.card_finishes(app._parse_card(DB[5])) == app.BASIC_FINISHES)
+check("finishes default when no prices", app.card_finishes(app._parse_card(next(c for c in DB if c["id"] == "sve-4"))) == app.BASIC_FINISHES)
 check("finish labels", app.finish_label("reverseHolofoil") == "Reverse holo" and
       app.finish_key("Reverse holo") == "reverseHolofoil" and app.finish_label("weirdFinishType") == "Weird finish type")
 c = app.apply_finish(dict(p), "reverseHolofoil")
@@ -198,7 +200,7 @@ check("no number in plain text", app.parse_number(["Illus. Ken Sugimori"], sets)
 m = app._parse_card(DB[0])
 check("number fit full", app.number_fit(m, [{"number": "025", "total": "165", "code": None}]) == app.NUMBER_BONUS_FULL)
 check("number fit part", app.number_fit(m, [{"number": "25", "total": "999", "code": None}]) == app.NUMBER_BONUS_PART)
-en = app._parse_card(DB[5])
+en = app._parse_card(next(c for c in DB if c["id"] == "sve-4"))
 check("wrong card type penalised", app.score_printing(en, {en["name"]: 0.77}, [], "pokemon", 0.25)[0] <
       app.score_printing(en, {en["name"]: 0.77}, [], "energy", 0.25)[0] - 0.1)
 check("number fit none", app.number_fit(m, [{"number": "26", "total": "200", "code": None}]) == 0.0)
@@ -224,7 +226,7 @@ check("copyright line skipped", app.title_variants("G2025 PokemonNintendoCreatur
 
 cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
 cat._run()
-check("name catalog downloads", cat.ready and len(cat.entries) == 4 and "ready" in cat.status())
+check("name catalog downloads", cat.ready and len(cat.entries) == 6 and "ready" in cat.status())
 check("name rank", cat.rank([("Pikachu", 0.9)])[0][0] == "Pikachu")
 check("name suggest", cat.suggest("pika")[0] == "Pikachu")
 
@@ -312,6 +314,24 @@ check("debug files", (run / "result.txt").exists() and (run / "crop_title.jpg").
       and (run / "crop_number.jpg").exists() and (run / "crop_art.jpg").exists())
 
 check("search by name", len(app.search_by_name("Pikachu")) == 3)
+app._PRINT_CACHE.clear()
+check("symbol names found by a looser search", any(m["sid"] == "bw9-40" for m in app.prints_for_names(["Nidoran ♀", "Nidoran ♂"])))
+
+
+def no_number_api(path, params=None, timeout=20):
+    if path.startswith("/cards/"):
+        return Resp({}, 503)
+    return fake_api(path, params, timeout)
+
+
+app.card_api = no_number_api
+app._PRINT_CACHE.clear()
+OCR["title"], OCR["number"] = [("Pikachu", 0.9)], [("077/198", 0.9)]
+res = app.recognize([IMAGES["img://sv1-62"].copy()], cat, sets=sets)
+check("number lookup error keeps the name results", res["matches"] and res["matches"][0]["name"] == "Pikachu"
+      and any("number lookup failed" in n for n in res["notes"]), res["notes"])
+app.card_api = fake_api
+app._PRINT_CACHE.clear()
 check("cards by number with code", [x["sid"] for x in app.cards_by_number("62", None, "SVI")] == ["sv1-62"])
 CALLS.clear()
 app._PRINT_CACHE.clear()

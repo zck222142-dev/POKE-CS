@@ -897,9 +897,25 @@ def prints_for_names(names):
             out = []
             for n in names:
                 out += _search(f'!name:"{n}"') or []
+        # names with symbols (Nidoran ♀, ... δ) don't always match an exact search: for any that
+        # came back empty, search the plain words and keep the cards whose name matches
+        def same(a, b):                   # exact apart from spacing and capitals (keeps the ♀ / ♂)
+            return re.sub(r"\s+", "", a).lower() == re.sub(r"\s+", "", b).lower()
+
+        for n in names:
+            if _has_symbol(n) and not any(same(m["name"], n) for m in out):
+                plain = re.sub(r"[^\w\s'.\-]", " ", n).strip()
+                if len(plain) >= 3:
+                    extra = _search(f'name:"{plain}"') or []
+                    seen = {m["sid"] for m in out}
+                    out += [m for m in extra if norm(m["name"]) == norm(n) and m["sid"] not in seen]
         return out
 
     return _cached(("names",) + tuple(sorted(n.lower() for n in names)), make)
+
+
+def _has_symbol(name):
+    return any(not (ch.isalnum() or ch in " '.-:&") for ch in str(name))
 
 
 def search_by_name(name):
@@ -2248,8 +2264,14 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
         top = [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
         if top:
             ms = prints_for_names(top)
-        if guesses and not any(number_fit(m, guesses) >= NUMBER_BONUS_FULL for m in ms):
-            for g in guesses[:2]:      # the name may be misread: look the number up by itself
+    except SourceBusy as e:
+        notes.append(str(e))
+    except Exception as e:  # noqa: BLE001 - recorded, and explained on screen
+        failed = e
+        log_error("card lookup (by name)")
+    if guesses and not any(number_fit(m, guesses) >= NUMBER_BONUS_FULL for m in ms):
+        try:       # the name may be misread, or its printing missing: look the number up by itself
+            for g in guesses[:2]:
                 tot = g.get("total") if str(g.get("total") or "").isdigit() else None
                 extra = cards_by_number(g["number"], tot, g.get("code"), sets)
                 if extra:
@@ -2257,11 +2279,14 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
                         name_scores.setdefault(m["name"], max(0.4, read_similarity(reads, m["name"])))
                     ms = _merge_prints(ms, extra)
                     break
-    except SourceBusy as e:
-        notes.append(str(e))
-    except Exception as e:  # noqa: BLE001 - recorded, and explained on screen
-        failed = e
-        log_error("card lookup")
+        except SourceBusy as e:
+            notes.append(str(e))
+        except Exception as e:  # noqa: BLE001
+            log_error("card lookup (by number)")
+            if not ms:
+                failed = e
+            else:
+                notes.append("The number lookup failed (database error), so the set may be wrong.")
     if not ms:
         if failed is not None:
             note = ("The card database didn't answer properly (it is being shut down by its owners and "
