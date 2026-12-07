@@ -493,6 +493,19 @@ qs = app.find_cards(blk)
 check("batch splits a 2x2 block", len(qs) == 4 and
       all(105000 < cv2.contourArea(q.astype("float32")) < 160000 for q in qs),
       [q.astype(int).tolist() for q in qs])
+# sideways cards: a single sideways card must not be mistaken for a 2x2 group
+side = np.full((1080, 1920, 3), (45, 58, 75), np.uint8)
+cv2.randn(side, (45, 58, 75), (12, 12, 12))
+for i in range(3):
+    cd = np.full((440, 316, 3), (200, 200, 205), np.uint8)
+    cd[18:422, 14:302] = (200, 205, 210)
+    cd[40:230, 20:296] = (90 + 30 * i, 120, 160)        # picture box: dark edge across the middle
+    cd[232:236, 14:302] = (30, 30, 30)
+    side[300:616, 200 + i * 560:640 + i * 560] = cv2.rotate(cd, cv2.ROTATE_90_CLOCKWISE)
+qs = app.find_cards(side)
+check("sideways cards found whole", len(qs) == 3 and
+      all(120000 < cv2.contourArea(q.astype("float32")) < 165000 for q in qs),
+      [int(cv2.contourArea(q.astype("float32"))) for q in qs])
 check("clear name asked alone", app.lookup_names([("Bronzor", 0.99), ("Bronzong", 0.79)]) == ["Bronzor"])
 check("tied names asked together", app.lookup_names([("Nidoran ♂", 0.97), ("Nidoran ♀", 0.97), ("Nidorino", 0.7)])
       == ["Nidoran ♂", "Nidoran ♀"])

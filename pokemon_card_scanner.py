@@ -1714,6 +1714,16 @@ def find_cards(frame, max_cards=24):
         cnts, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in cnts:
             consider(c, 0)
+    # edges after smoothing that keeps sharp edges but blurs wood grain: finds dark cards whose
+    # thin silver border is the only thing that stands out from a dark table
+    smooth = cv2.cvtColor(cv2.bilateralFilter(small, 9, 75, 75), cv2.COLOR_BGR2GRAY)
+    for lo, hi in ((40, 120), (60, 160)):
+        edges = cv2.morphologyEx(cv2.Canny(smooth, lo, hi), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            q = _fit_quad(c, 0.004 * sw * sh, 0.6 * sw * sh)
+            if q is not None:
+                best.append((1, cv2.contourArea(q.astype("float32")), q))
     # colour and light / dark separation (silver and yellow edges, patterned tables)
     for mask in _card_masks(small):
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1724,7 +1734,9 @@ def find_cards(frame, max_cards=24):
     four = []
     for prio, a, q in best:      # card-shaped, but the table shows down the middle: a 2 x 2 group
         if _middle_line_darkness(q, g) < 0.6:
-            for column in _split_quad(q, 2, g, side_by_side=True):         # the two columns first
+            oq = order_quad(q)
+            tall = np.linalg.norm(oq[3] - oq[0]) >= np.linalg.norm(oq[1] - oq[0])
+            for column in _split_quad(q, 2, g, side_by_side=tall):         # the two columns first
                 four += [(prio, a / 4, piece) for piece in _split_quad(column, 2, g, side_by_side=False)]
     best += four
     med = float(np.median([a for _, a, _ in best]))
@@ -1831,22 +1843,23 @@ def _split_quad(q, k, gray=None, side_by_side=None):
 
 
 def _middle_line_darkness(q, gray):
-    """Brightness of the line down the middle of an outline's width, against the outline's usual
-    brightness. A single card is bright there (0.8 and up on testers' photos); two columns of
-    cards have the table showing through (about 0.2)."""
+    """Brightness of the line along the middle of an outline's short side (down the middle of a
+    card's width, whichever way the card lies), against the outline's usual brightness. A single
+    card is bright there (0.8 and up on testers' photos); two columns of cards have the table
+    showing through (about 0.2). Measured across the short side, because across the long side
+    every card has the dark edge of its picture box."""
     q = order_quad(q)
     a, b, c, d = q
-    wide_len = int(max(np.linalg.norm(b - a), np.linalg.norm(c - d)))
-    tall_len = int(max(np.linalg.norm(d - a), np.linalg.norm(c - b)))
-    if wide_len < 20 or tall_len < 20:
+    wd = (np.linalg.norm(b - a) + np.linalg.norm(c - d)) / 2
+    ht = (np.linalg.norm(d - a) + np.linalg.norm(c - b)) / 2
+    strip, _ = _strip_of(q, gray, wide=wd < ht)      # the short side runs down the strip
+    if strip is None:
         return 1.0
-    src = np.array([a, d, c, b], dtype="float32")          # turn it so the width runs down the picture
-    dst = np.array([[0, 0], [tall_len - 1, 0], [tall_len - 1, wide_len - 1], [0, wide_len - 1]], dtype="float32")
-    strip = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(src, dst), (tall_len, wide_len))
-    prof = strip[:, int(tall_len * 0.1):int(tall_len * 0.9)].mean(axis=1)
+    n, across = strip.shape[:2]
+    prof = strip[:, int(across * 0.1):max(int(across * 0.9), int(across * 0.1) + 1)].mean(axis=1)
     prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")
-    mid, win = wide_len // 2, max(3, int(wide_len * 0.08))
-    inner = prof[int(wide_len * 0.08):int(wide_len * 0.92)]
+    mid, win = n // 2, max(3, int(n * 0.08))
+    inner = prof[int(n * 0.08):int(n * 0.92)]
     base = float(np.median(inner)) if len(inner) else 0.0
     return float(prof[mid - win:mid + win].min()) / base if base > 0 else 1.0
 
