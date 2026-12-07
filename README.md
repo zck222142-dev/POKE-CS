@@ -115,6 +115,8 @@ your OK. Take the card away before showing the next one.
    then **visit this website**. Then allow the camera.
 4. Hold a card inside the frame on your phone. When it is sharp and still, the phone sends one
    full-resolution photo to the PC, where you confirm it.
+5. Don't want it to send by itself? Turn **Auto send** off on the phone page. The frame still turns
+   green when the card is ready, and you press **Send this card**. The phone remembers your choice.
 
 ### Add without a camera
 Click **Add by name / number...** and type part of a name (suggestions appear as you type), or

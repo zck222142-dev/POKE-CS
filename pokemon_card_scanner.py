@@ -2869,10 +2869,19 @@ PHONE_PAGE = r"""<!doctype html>
  #msg{font-size:17px;min-height:26px;margin:8px 0}
  .ok{color:#38d996}.warn{color:#ffb547}
  #sent{max-width:60%;max-height:20vh;border-radius:8px;margin:4px auto;display:none}
+ .row{display:none;align-items:center;justify-content:space-between;background:#252938;border-radius:14px;padding:12px 14px;margin:10px 0;font-size:16px;font-weight:600;color:#c8cddc;text-align:left}
+ .sw{position:relative;width:54px;height:30px;flex:none}
+ .sw input{opacity:0;width:0;height:0}
+ .knob{position:absolute;inset:0;background:#3a3f52;border-radius:999px;transition:background .15s}
+ .knob:before{content:"";position:absolute;width:24px;height:24px;left:3px;top:3px;background:#fff;border-radius:50%;transition:transform .15s}
+ .sw input:checked+.knob{background:#38d996}
+ .sw input:checked+.knob:before{transform:translateX(24px)}
 </style></head><body><div class="wrap">
 <h1>Pokemon Card Scanner</h1>
 <p id="intro">Starting the camera...</p>
 <div id="stage"><video id="v" playsinline muted autoplay></video><div id="guide"></div><div id="pill">Starting...</div></div>
+<div class="row" id="autorow"><span id="autotxt">Send automatically when the card is still</span>
+<label class="sw"><input type="checkbox" id="auto" checked><span class="knob"></span></label></div>
 <button id="now" class="alt" style="display:none">Send now</button>
 <div id="msg"></div>
 <img id="sent" alt="">
@@ -2911,7 +2920,7 @@ async function poll(id){
   }
   done();
 }
-function done(){ busy = false; waitGone = true; goneCount = 0; still = 0; }
+function done(){ busy = false; waitGone = auto; goneCount = 0; still = 0; }
 function fileSend(f){ if(f){ upload(f, false, URL.createObjectURL(f)); } }
 for(const id of ["cam", "pick"]) $(id).addEventListener("change", e => { fileSend(e.target.files[0]); e.target.value = ""; });
 
@@ -2957,6 +2966,29 @@ async function sendNow(){
 }
 $("now").addEventListener("click", sendNow);
 
+// ---------------- Auto send switch (remembered on this phone)
+let auto = true;
+try{ auto = localStorage.getItem("autoSend") !== "0"; }catch(e){}
+$("auto").checked = auto;
+function applyAuto(){
+  $("now").className = auto ? "alt" : "";
+  $("now").textContent = auto ? "Send now" : "Send this card";
+  $("autotxt").textContent = auto ? "Auto send is ON - sends by itself when the card is sharp and still"
+                                  : "Auto send is OFF - press Send this card";
+  if($("stage").style.display === "block"){
+    $("intro").textContent = auto
+      ? "Put a card inside the frame and hold it still. It is sent automatically, and you confirm it on the computer."
+      : "Put a card inside the frame, wait for the green frame, then press Send this card. You confirm it on the computer.";
+  }
+  still = 0;
+  if(!auto) waitGone = false;
+}
+$("auto").addEventListener("change", e => {
+  auto = e.target.checked;
+  try{ localStorage.setItem("autoSend", auto ? "1" : "0"); }catch(err){}
+  applyAuto();
+});
+
 function tick(){
   if(!video.videoWidth) return;
   layoutGuide();
@@ -2974,6 +3006,7 @@ function tick(){
   if(m.edge < 0.07){ still = 0; setPill("Hold a card inside the frame", ""); return; }
   if(moved > 5){ still = 0; setPill("Hold still...", "warn"); return; }
   if(m.sharp < 0.85 * best || m.sharp < 25){ still = 0; setPill("Not sharp yet - hold steady", "warn"); return; }
+  if(!auto){ still = 0; setPill("Ready - press Send this card", "good"); return; }
   still++;
   setPill("Hold still...  " + Math.min(100, Math.round(still * 100 / 6)) + "%", "good");
   if(still >= 6){ still = 0; setPill("Captured!", "good"); sendNow(); }
@@ -2988,8 +3021,8 @@ async function startCamera(){
     const s = await navigator.mediaDevices.getUserMedia({audio: false, video: {
       facingMode: {ideal: "environment"}, width: {ideal: 1920}, height: {ideal: 1080}}});
     video.srcObject = s; await video.play();
-    $("stage").style.display = "block"; $("now").style.display = "block";
-    $("intro").textContent = "Put a card inside the frame and hold it still. It is sent automatically, and you confirm it on the computer.";
+    $("stage").style.display = "block"; $("now").style.display = "block"; $("autorow").style.display = "flex";
+    applyAuto();
     try{ const t = s.getVideoTracks()[0]; t.applyConstraints({advanced: [{focusMode: "continuous"}]}).catch(() => {}); }catch(e){}
     try{ if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(() => {}); }catch(e){}
     setInterval(tick, 110);
