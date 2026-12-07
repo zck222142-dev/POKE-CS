@@ -271,6 +271,26 @@ OCR["title"], OCR["number"] = [], []
 res = app.recognize([photo], cat, sets=sets)
 check("nothing read gives a note", not res["matches"] and "Couldn't read" in res["note"])
 
+# upside-down card: nothing at the bottom, the number is found once the card is turned round
+FLIP = {"n": 0}
+
+
+def flip_engine(img):
+    h, w = img.shape[:2]
+    if w / h > 7:
+        FLIP["n"] += 1
+        lines = [("063/198", 0.9)] if FLIP["n"] > 3 else []     # the first try (3 treatments) finds nothing
+    else:
+        lines = [("Raichu", 0.9)] if FLIP["n"] > 3 else []
+    return [[[[0, 10], [100, 10], [100, 40], [0, 40]], t, c] for t, c in lines], 0.01
+
+
+app._OCR["engine"] = flip_engine
+res = app.recognize([IMAGES["img://sv1-63"].copy()], cat, sets=sets)
+check("upside-down card turned round", res["matches"] and res["matches"][0]["sid"] == "sv1-63"
+      and any("upside down" in t for t in res["number_reads"]), res.get("number_reads"))
+app._OCR["engine"] = fake_engine
+
 dbg = Path(tempfile.mkdtemp())
 OCR["title"] = [("Pikachu", 0.9)]
 OCR["number"] = [("025/165", 0.9)]

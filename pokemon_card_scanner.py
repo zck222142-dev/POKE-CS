@@ -1868,7 +1868,8 @@ MODE_SUPERTYPE = {"pokemon": "Pokémon", "trainer": "Trainer", "energy": "Energy
 TITLE_BOXES = {"pokemon": (0.03, 0.015, 0.80, 0.12),
                "trainer": (0.03, 0.02, 0.97, 0.20),
                "energy": (0.03, 0.02, 0.97, 0.20)}
-NUMBER_BOX = (0.02, 0.915, 0.98, 0.995)     # the whole bottom edge: the number is left or right by era
+NUMBER_BOX = (0.0, 0.905, 1.0, 0.998)       # the whole bottom edge, corner to corner: the number is
+                                            # bottom-left on newer cards and bottom-right on older ones
 NUMBER_BONUS_FULL = 0.35    # number AND set (code or printed total) agree: very strong evidence
 NUMBER_BONUS_PART = 0.10    # only the number agrees
 ART_COMPARE_LIMIT = 40      # how many printings get their picture compared per scan
@@ -2114,27 +2115,48 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
     emit = emit or (lambda kind, value: None)
     mode = mode if mode in MODE_SUPERTYPE else "pokemon"
     prepared = [enhance(c) for c in cards]
-    reads = read_name_reads(prepared, catalog, mode) if prepared else []
-    name_scores = dict(catalog.rank(reads, limit=8)) if catalog is not None and catalog.ready else {}
     notes = []
-    if reads and online and (catalog is None or not catalog.ready or max(name_scores.values(), default=0.0) < 0.7):
-        try:   # the local name list is unsure (or not loaded yet): ask the database too
-            for text in lookup_texts(reads):
-                found = name_autocomplete(text)[:5]
-                for nm in found:
-                    name_scores.setdefault(nm, max(0.45, read_similarity(reads, nm)))
-                if found:
-                    break
-        except SourceBusy as e:
-            notes.append(str(e))
-        except Exception:
-            pass
+
+    def names_from(reads):
+        scores = dict(catalog.rank(reads, limit=8)) if catalog is not None and catalog.ready else {}
+        if reads and online and (catalog is None or not catalog.ready or max(scores.values(), default=0.0) < 0.7):
+            try:   # the local name list is unsure (or not loaded yet): ask the database too
+                for text in lookup_texts(reads):
+                    found = name_autocomplete(text)[:5]
+                    for nm in found:
+                        scores.setdefault(nm, max(0.45, read_similarity(reads, nm)))
+                    if found:
+                        break
+            except SourceBusy as e:
+                notes.append(str(e))
+            except Exception:
+                pass
+        return scores
+
+    reads = read_name_reads(prepared, catalog, mode) if prepared else []
+    name_scores = names_from(reads)
     ranked = sorted(name_scores.items(), key=lambda kv: -kv[1])[:6]
     name_cands = [{"name": n, "name_score": s, "art_score": None, "final": s, "art_bytes": None}
                   for n, s in ranked]
     emit("names", {"cands": [dict(c) for c in name_cands], "reads": list(reads), "mode": mode})
 
     guesses, number_reads = (read_number(cards[0], sets) if (read_num and cards) else ([], []))
+    if read_num and cards and not guesses and (not ranked or ranked[0][1] < 0.8):
+        # nothing along the bottom and no sure name: is the card upside down in the photo?
+        flipped = [cv2.rotate(c, cv2.ROTATE_180) for c in cards]
+        g2, raw2 = read_number(flipped[0], sets)
+        if g2:
+            cards, guesses = flipped, g2
+            number_reads = number_reads + ["(the card was upside down - turned it round)"] + raw2
+            prepared = [enhance(c) for c in cards]
+            reads2 = read_name_reads(prepared, catalog, mode)
+            scores2 = names_from(reads2)
+            if max(scores2.values(), default=0.0) >= max(name_scores.values(), default=0.0):
+                reads, name_scores = reads2, scores2
+                ranked = sorted(name_scores.items(), key=lambda kv: -kv[1])[:6]
+                name_cands = [{"name": n, "name_score": s, "art_score": None, "final": s, "art_bytes": None}
+                              for n, s in ranked]
+                emit("names", {"cands": [dict(c) for c in name_cands], "reads": list(reads), "mode": mode})
     base = {"reads": reads, "notes": notes, "mode": mode, "number_reads": number_reads,
             "guesses": guesses, "hit": None, "confirmed": None,
             "name_list": catalog.status() if catalog is not None else ""}
