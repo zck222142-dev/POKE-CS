@@ -353,6 +353,9 @@ iw = app.ImportWindow(root, a)
 iw.text.get = lambda *x: "4 Pikachu MEW 25\n2 Raichu SVI 63"
 iw.compare()
 check("import compare runs", iw.cmp["need"] == 6)
+a.debug_var.set(True)
+a.on_debug_change()
+check("ticking diagnostics makes the folder", app.DEBUG_DIR.is_dir())
 a.show_find(dict(a.cards[0]))
 check("find runs", True)
 a.export_view

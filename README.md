@@ -218,7 +218,7 @@ but not vouched for by a public authority, which is why the browser warns you th
 | `Exports/` | Default place for exported files |
 | `card_names.json`, `sets.json` | Cached lists of card names and sets |
 | `PhoneCertificate/` | The phone link's certificate and private key |
-| `Debug/` | Only if you turn on *Save diagnostic pictures* |
+| `Debug/` | Diagnostic pictures. Made when you tick *Save diagnostic pictures*; open it from **Settings > Data** |
 | `Backups/` | Safety copies and automatic backups |
 | `recent_adds.json` | The last 20 adds, for Undo |
 | `error log.txt` | Only exists if something went wrong; send it if you report a problem |
@@ -296,8 +296,8 @@ but not vouched for by a public authority, which is why the browser warns you th
 | Phone can't connect | Same Wi-Fi? Not a guest network? Firewall prompt allowed? |
 | *No release found* when updating | Make sure the GitHub repository is public and the build finished with a green check |
 
-To help tune the reader, turn on **Camera > Save diagnostic pictures**, scan a few cards, and look
-in `Documents/Pokemon Card Scanner/Debug/`. Each scan saves `result.txt` (what was read and how each
+To help tune the reader, turn on **Camera > Save diagnostic pictures**, scan a few cards, then click
+**Settings > Data > Open the diagnostics folder** (it is `Documents/Pokemon Card Scanner/Debug/`). Each scan saves `result.txt` (what was read and how each
 guess scored) and the crops it looked at: `crop_title.jpg`, `crop_number.jpg` and `crop_art.jpg`.
 Sending those is the fastest way to improve the reading.
 

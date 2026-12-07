@@ -4841,6 +4841,9 @@ class SettingsWindow(tk.Toplevel):
         cb.bind("<<ComboboxSelected>>", lambda e: self._keep_changed())
         ttk.Button(row, text="Clean up now", style="Small.TButton", command=self._cleanup).pack(side="left", padx=8)
         ttk.Button(row, text="Delete them all...", style="Small.TButton", command=self._delete_all).pack(side="left")
+        ttk.Button(f, text="Open the diagnostics folder", style="Small.TButton",
+                   command=lambda: (ensure_dirs(), DEBUG_DIR.mkdir(parents=True, exist_ok=True), open_folder(DEBUG_DIR))
+                   ).pack(anchor="w", pady=(8, 0))
         self.size_var = tk.StringVar()
         ttk.Label(f, textvariable=self.size_var, style=P).pack(anchor="w", pady=(8, 0))
         self._size()
@@ -6075,7 +6078,12 @@ class ScannerApp:
         self.settings["debug"] = bool(self.debug_var.get())
         save_json(SETTINGS_FILE, self.settings)
         if self.debug_var.get():
-            self.set_status(f"Diagnostic pictures will be saved in: {DEBUG_DIR}")
+            try:
+                DEBUG_DIR.mkdir(parents=True, exist_ok=True)      # so the folder is there to find straight away
+            except OSError:
+                pass
+            self.set_status(f"Diagnostic pictures will be saved in: {DEBUG_DIR}  "
+                            "(Settings > Data > Open the diagnostics folder)")
 
     def apply_focus(self):
         auto = self.autofocus.get()
