@@ -683,10 +683,12 @@ def _money(v):
 # The finishes the price data knows about, in the order they are offered.
 FINISHES = [("normal", "Normal"), ("holofoil", "Holo"), ("reverseHolofoil", "Reverse holo"),
             ("1stEditionHolofoil", "1st Edition holo"), ("1stEditionNormal", "1st Edition"),
-            ("unlimitedHolofoil", "Unlimited holo"), ("unlimitedNormal", "Unlimited")]
+            ("unlimitedHolofoil", "Unlimited holo"), ("unlimitedNormal", "Unlimited"),
+            ("textureFoil", "Texture foil")]
 FINISH_LABELS = dict(FINISHES)
 FINISH_KEYS = [k for k, _ in FINISHES]
-BASIC_FINISHES = ["normal", "holofoil", "reverseHolofoil"]    # offered when a card has no price data
+BASIC_FINISHES = ["normal", "holofoil", "reverseHolofoil", "textureFoil"]   # always on offer for new scans
+ALWAYS_FINISHES = ["textureFoil"]   # the price data doesn't list it, so every printing offers it
 
 
 def finish_label(key):
@@ -716,10 +718,12 @@ def _card_prices(c):
 
 
 def card_finishes(card):
-    """The finishes this printing comes in (from its price data), in a sensible order."""
+    """The finishes this printing comes in (from its price data), in a sensible order. Texture foil
+    is always offered too: the price data has no entry for it, so it can't say which cards have it."""
     have = list((card.get("prices") or {}).keys())
     if not have:
         return list(BASIC_FINISHES)
+    have += [f for f in ALWAYS_FINISHES if f not in have]
     return sorted(have, key=lambda k: FINISH_KEYS.index(k) if k in FINISH_KEYS else len(FINISH_KEYS))
 
 
@@ -1173,7 +1177,7 @@ def launch_installer(path):
 ACTIONS = [
     ("snap", "Snap a card with the camera", "space"),
     ("auto", "Switch Manual / Auto capture", "a"),
-    ("finish", "Switch new scans Normal / Holo / Reverse holo", "t"),
+    ("finish", "Switch new scans Normal / Holo / Reverse holo / Texture foil", "t"),
     ("card_mode", "Switch card type Pokémon / Trainer / Energy", "m"),
     ("scan_action", "Switch scan action Add / Find", "s"),
     ("batch_mode", "Switch Batch mode on / off", "b"),
@@ -5958,9 +5962,11 @@ class ScannerApp:
             ttk.Radiobutton(opt, text=text, value=val, variable=self.mode_var,
                             style="Seg.Toolbutton", command=self.on_mode_change,
                             takefocus=0).pack(side="left", padx=(0, 2))
-        ttk.Label(opt, text="   New scans are", style="PanelMuted.TLabel").pack(side="left", padx=(0, 8))
+        optf = ttk.Frame(cam, style="Panel.TFrame")       # its own row: four finishes don't fit beside Capture
+        optf.pack(fill="x", pady=(8, 0))
+        ttk.Label(optf, text="New scans are", style="PanelMuted.TLabel").pack(side="left", padx=(0, 8))
         for val in BASIC_FINISHES:
-            ttk.Radiobutton(opt, text=finish_label(val), value=val, variable=self.finish,
+            ttk.Radiobutton(optf, text=finish_label(val), value=val, variable=self.finish,
                             style="Seg.Toolbutton", command=self.on_finish_change,
                             takefocus=0).pack(side="left", padx=(0, 2))
         opt2 = ttk.Frame(cam, style="Panel.TFrame")

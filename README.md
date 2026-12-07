@@ -18,7 +18,7 @@ keeping track of a collection: install it, hold up a card, confirm the guess.
   one at a glance. You always confirm before a card is added.
 - **Finds the exact printing.** Many cards share a name (there are hundreds of Pikachu), so the
   app reads the number at the bottom and compares the picture to tell them apart.
-- **Keeps track of the finish:** Normal, Holo, Reverse holo, 1st Edition and so on.
+- **Keeps track of the finish:** Normal, Holo, Reverse holo, Texture foil, 1st Edition and so on.
 - **Counts copies.** Scanning the same printing and finish again adds to its quantity.
 - **Sorts and filters** by name, set, quantity, scan order, card type (Pokémon / Trainer / Energy)
   and energy type.
@@ -74,9 +74,10 @@ in the two small boxes under *Printings*. Turn reading off in **Settings > Gener
 camera is too blurry to read it.
 
 ### Finishes
-The **New scans are** switch (key **T**) sets the finish you usually scan: Normal, Holo or
-Reverse holo. In the confirm window the **Finish** list shows only the finishes that printing comes
-in (when the card database knows them). **Change finish** under your list (key **F**) moves the
+The **New scans are** switch (key **T**) sets the finish you usually scan: Normal, Holo,
+Reverse holo or Texture foil. In the confirm window the **Finish** list shows the finishes that
+printing comes in (when the card database knows them), plus **Texture foil**, which is always on
+offer because the card database doesn't record it (so it has no price either). **Change finish** under your list (key **F**) moves the
 selected cards to the next finish. The app can't see the finish from the photo, so check it
 yourself.
 
