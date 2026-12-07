@@ -85,6 +85,10 @@ def fake_api(path, params=None, timeout=20):
             sets[s["id"]] = s
         return Resp({"data": list(sets.values())})
     q = params.get("q", "")
+    if path.startswith("/cards/"):
+        cid = path.split("/")[-1]
+        hit = [c for c in DB if c["id"] == cid]
+        return Resp({"data": hit[0]}) if hit else Resp({"error": "not found"}, 404)
     if params.get("select") == "name" and not q:
         page = int(params.get("page", 1))
         names = [{"name": c["name"]} for c in DB]
@@ -195,6 +199,9 @@ check("number fit none", app.number_fit(m, [{"number": "26", "total": "200", "co
 check("title variants drop HP and BASIC", "Pikachu" in app.title_variants("BASIC Pikachu HP 60"),
       app.title_variants("BASIC Pikachu HP 60"))
 check("evolves-from line skipped", app.title_variants("Evolves from Pikachu") == [])
+check("misread BASIC label dropped", "Yamask" in app.title_variants("ASIS Yamask"), app.title_variants("ASIS Yamask"))
+check("BAS1C label dropped", "Pikachu ex" in app.title_variants("BAS1C Pikachu ex HP 200"))
+check("copyright line skipped", app.title_variants("G2025 PokemonNintendoCreaturesGAME FREAx") == [])
 
 cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
 cat._run()
@@ -241,6 +248,25 @@ check("debug files", (run / "result.txt").exists() and (run / "crop_title.jpg").
 
 check("search by name", len(app.search_by_name("Pikachu")) == 3)
 check("cards by number with code", [x["sid"] for x in app.cards_by_number("62", None, "SVI")] == ["sv1-62"])
+CALLS.clear()
+app._PRINT_CACHE.clear()
+check("number by id via set list", [x["sid"] for x in app.cards_by_number("025", "165", None, sets)] == ["sv3pt5-25"]
+      and CALLS[0][0] == "/cards/sv3pt5-25", CALLS)
+check("number by id with code", [x["sid"] for x in app.cards_by_number("62", None, "SVI", sets)] == ["sv1-62"])
+
+
+def broken_api(path, params=None, timeout=20):
+    return Resp({}, 503)
+
+
+app.card_api = broken_api
+app._PRINT_CACHE.clear()
+OCR["title"] = [("Raichu", 0.9)]
+OCR["number"] = []
+res = app.recognize([IMAGES["img://sv1-63"].copy()], cat, sets=sets)
+check("server errors explained, not 'not found'", "didn't answer" in res["note"], res["note"])
+app.card_api = fake_api
+app._PRINT_CACHE.clear()
 FLAKY = {"n": 0}
 real_once = app._card_api_once
 
@@ -297,6 +323,15 @@ check("load missing deck", d2 == [])
 (tmp / "old.json").write_text(json.dumps([{"name": "X", "price": 1}]), encoding="utf-8")
 d3 = app.load_cards(tmp / "old.json")
 check("load fills defaults", d3[0]["finish"] == "normal" and d3[0]["prices"] == {} and d3[0]["types"] == [])
+
+# ------------------------------------------------------------------ tests: finding the card in a photo
+synthetic = np.full((1080, 1920, 3), (40, 60, 90), np.uint8)
+cv2.randn(synthetic, (40, 60, 90), (18, 18, 18))
+card_img = np.full((700, 500, 3), (200, 200, 205), np.uint8)
+card_img[30:670, 25:475] = (180, 120, 190)
+synthetic[190:890, 710:1210] = card_img
+q = app.detect_card(synthetic)
+check("card on textured table found", q is not None and abs(q[0][0] - 710) < 25 and abs(q[2][1] - 890) < 25, q)
 
 # ------------------------------------------------------------------ tests: windows (fake screen)
 app.CameraStream = type("Cam", (), {"__init__": lambda self, *a, **k: setattr(self, "state", "none"),

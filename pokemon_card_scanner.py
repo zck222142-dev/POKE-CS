@@ -130,7 +130,7 @@ BOX_HEIGHT_FRACTION = 0.92           # size of the guide frame
 # Version. The installer build (GitHub Actions) writes build_info.txt next to the app with
 # the full version (for example 1.3.27) and the name of your GitHub repository, so the
 # app knows what it is and where to look for updates. Running from source: version x.y.0.
-APP_BASE_VERSION = "0.1"
+APP_BASE_VERSION = "0.2"
 
 
 def app_dir():
@@ -787,19 +787,36 @@ _blocked_until = 0.0
 API_KEY = {"key": ""}        # optional: only for someone who already has a key (new ones can't be made)
 
 
-def card_api(path, params=None, timeout=20):
-    """One request to the card database. The service is being wound down and sometimes fails a
-    request that works a moment later, so a server error or a dropped connection is tried once more."""
-    for attempt in (1, 2):
+API_TRIES = 3
+
+
+def card_api(path, params=None, timeout=30):
+    """One request to the card database. The service is being wound down and often fails a
+    request that works a moment later, so a server error, a timeout or a dropped connection is
+    tried again (3 tries in all, waiting a little longer each time)."""
+    r = None
+    for attempt in range(1, API_TRIES + 1):
         try:
             r = _card_api_once(path, params, timeout)
         except requests.RequestException:
-            if attempt == 2:
+            if attempt == API_TRIES:
                 raise
+            time.sleep(1.5 * attempt)
             continue
-        if r.status_code < 500 or attempt == 2:
+        if r.status_code < 500 or attempt == API_TRIES:
             return r
+        time.sleep(1.5 * attempt)
     return r
+
+
+class SourceDown(Exception):
+    """The card database answered with an error (not 'not found')."""
+
+
+def _check(r):
+    if r.status_code >= 500:
+        raise SourceDown(f"the card database had a server error ({r.status_code})")
+    r.raise_for_status()
 
 
 def _card_api_once(path, params, timeout):
@@ -842,7 +859,7 @@ def _search(q, limit=250, order="-set.releaseDate"):
         return None
     if r.status_code == 404:
         return []
-    r.raise_for_status()
+    _check(r)
     return [_parse_card(c) for c in r.json().get("data", [])][:limit]
 
 
@@ -906,15 +923,44 @@ def norm_number(n):
     return (m.group(1) + m.group(2) + m.group(3)).upper()
 
 
-def cards_by_number(number, total=None, set_code=None):
+def card_by_id(cid):
+    """One card by its id (like sv8pt5-36): the simplest request the database has."""
+    def make():
+        r = card_api("/cards/" + requests.utils.quote(cid, safe="-"))
+        if r.status_code in (400, 404):
+            return []
+        _check(r)
+        return [_parse_card(r.json().get("data") or {})]
+    return _cached(("id", cid.lower()), make)
+
+
+def cards_by_number(number, total=None, set_code=None, sets=None):
     """The printings with this collector number, narrowed by the set code printed on the card
-    (like SVI) or by the set's printed total (the 165 in 025/165). Only the simplest search is
-    sent (every card with that number, one per set at most); the set is picked out here."""
+    (like SVI) or by the set's printed total (the 165 in 025/165).
+    With the set list loaded, the set is worked out here and the card is asked for by its id
+    (set id + number, like sv8pt5-36). Otherwise every card with that number is fetched and the
+    right set picked out here."""
     num = re.sub(r"[^A-Za-z0-9]", "", str(number or "")).upper()
     code = re.sub(r"[^A-Za-z0-9]", "", str(set_code or "")).upper()
     tot = _int(total) if str(total or "").isdigit() else 0
     if not num or not (code or tot):
         return []
+    if sets is not None and getattr(sets, "ready", False):
+        if code:
+            cands = [sets.codes[code]] if code in sets.codes else \
+                    [x for x in sets.sets.values() if x["id"].upper() == code]
+        else:
+            cands = [x for x in sets.sets.values() if x.get("total") == tot]
+        cands = sorted(cands, key=lambda x: x.get("released", ""), reverse=True)[:4]
+        out = []
+        for st in cands:
+            for v in dict.fromkeys([norm_number(num), num]):
+                got = card_by_id(f"{st['id']}-{v}")
+                if got:
+                    out += got
+                    break
+        if out:
+            return out
     variants = list(dict.fromkeys([num, norm_number(num)]))
     q = " OR ".join(f"number:{v}" for v in variants)
     found = _cached(("number", q), lambda: _search(q, limit=250) or [])
@@ -1254,14 +1300,20 @@ class NameCatalog:
         found, page, pages = set(), 1, 1
         while page <= pages:
             r = None
-            for _ in range(8):
+            for tries in range(10):        # the database is unreliable: be patient, page by page
                 try:
                     r = card_api("/cards", {"select": "name", "pageSize": 250, "page": page,
                                             "orderBy": "id"}, timeout=60)
-                    break
+                    if r.status_code == 200:
+                        break
                 except SourceBusy as e:    # someone is scanning, or we were asked to wait
                     time.sleep(min(90, e.seconds))
-            if r is None or r.status_code != 200:
+                    continue
+                except requests.RequestException:
+                    pass
+                r = None
+                time.sleep(min(60, 5 * (tries + 1)))
+            if r is None:
                 return None
             js = r.json()
             found.update(str(c.get("name")) for c in js.get("data", []) if c.get("name"))
@@ -1417,9 +1469,65 @@ def portrait_quad(q):
     return np.roll(q, -1, axis=0) if wd > ht else q
 
 
+def _fit_quad(c, min_area, max_area):
+    """A contour -> 4 card corners, or None. Rounded corners and fingers make the outline a
+    few points too many, so the outline is simplified a little more each try until it has 4."""
+    area = cv2.contourArea(c)
+    if area < min_area or area > max_area:
+        return None
+    hull = cv2.convexHull(c)
+    peri = cv2.arcLength(hull, True)
+    pts = None
+    for eps in (0.02, 0.03, 0.045, 0.06):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4:
+            pts = approx.reshape(4, 2)
+            break
+        if len(approx) < 4:
+            break
+    if pts is None:      # still not 4 corners: use the tightest rotated box if it fits well
+        rect = cv2.minAreaRect(hull)
+        rect_area = rect[1][0] * rect[1][1]
+        if rect_area <= 0 or cv2.contourArea(hull) / rect_area < 0.85:
+            return None
+        pts = cv2.boxPoints(rect)
+    q = order_quad(pts)
+    wd = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
+    ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
+    if wd <= 0 or ht <= 0 or abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) > 0.14:
+        return None
+    return q
+
+
+def _card_masks(small):
+    """Black-and-white pictures that separate the card from the table without relying on
+    dark card borders: (1) how different each spot's colour is from the table, where the
+    table's colour is taken from the edge of the picture, and (2) plain light / dark."""
+    blur = cv2.GaussianBlur(small, (7, 7), 0)
+    lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB).astype(np.float32)
+    h, w = lab.shape[:2]
+    m = max(4, int(0.04 * min(h, w)))
+    edge = np.concatenate([lab[:m].reshape(-1, 3), lab[-m:].reshape(-1, 3),
+                           lab[:, :m].reshape(-1, 3), lab[:, -m:].reshape(-1, 3)])
+    dist = np.linalg.norm(lab - np.median(edge, axis=0), axis=2)
+    dist = np.clip(dist * (255.0 / max(float(dist.max()), 1.0)), 0, 255).astype(np.uint8)
+    _, far = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+    _, light = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    out = []
+    for mask in (far, light, 255 - light):
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        out.append(mask)
+    return out
+
+
 def detect_card(frame):
     """Find a card-shaped outline in the picture. Returns 4 corner points (in the
-    picture's own pixels) or None."""
+    picture's own pixels) or None. Edges are tried first (good for dark borders); then the
+    card is separated from the table by colour, which works for silver and yellow borders on
+    a patterned table. The biggest card-shaped outline wins, so an outline drawn around the
+    picture box or text box inside the card loses to the whole card."""
     h, w = frame.shape[:2]
     scale = 480.0 / max(h, w) if max(h, w) > 480 else 1.0
     small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale != 1.0 else frame
@@ -1427,37 +1535,25 @@ def detect_card(frame):
     g = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(g)   # helps in dim rooms
     g = cv2.GaussianBlur(g, (5, 5), 0)
     sh, sw = g.shape
-    best, best_area = None, 0.0
+    lo_area, hi_area = 0.06 * sw * sh, 0.95 * sw * sh
+    found = []
     for lo, hi in ((30, 90), (10, 45)):
         edges = cv2.Canny(g, lo, hi)
         edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
         cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:10]:
-            area = cv2.contourArea(c)
-            if area < 0.06 * sw * sh or area > 0.95 * sw * sh:
-                continue
-            approx = cv2.approxPolyDP(c, 0.02 * cv2.arcLength(c, True), True)
-            if len(approx) == 4 and cv2.isContourConvex(approx):
-                pts = approx.reshape(4, 2)
-            else:   # fingers / rounded corners: use the tightest rotated box instead
-                box = cv2.boxPoints(cv2.minAreaRect(c))
-                box_area = cv2.contourArea(box.astype("float32"))
-                if box_area <= 0 or area / box_area < 0.80:
-                    continue
-                pts = box
-            q = order_quad(pts)
-            wd = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
-            ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
-            if wd <= 0 or ht <= 0:
-                continue
-            if abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) > 0.14:
-                continue
-            if area > best_area:
-                best, best_area = q, area
-        if best is not None:
-            break
-    if best is None:
+            q = _fit_quad(c, lo_area, hi_area)
+            if q is not None:
+                found.append(q)
+    for mask in _card_masks(small):
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:3]:
+            q = _fit_quad(c, lo_area, hi_area)
+            if q is not None:
+                found.append(q)
+    if not found:
         return None
+    best = max(found, key=lambda q: cv2.contourArea(q.astype("float32")))
     return portrait_quad(best / scale)
 
 
@@ -1578,10 +1674,14 @@ def card_box(frame, frac=BOX_HEIGHT_FRACTION):
     return x1, y1, x1 + bw, y1 + bh
 
 
+LAST_SOURCE = {"frame": None, "quad": None}     # the last photo a card was cut from (diagnostics)
+
+
 def extract_card(frame, quad=None, frac=BOX_HEIGHT_FRACTION):
     """Best-effort flat picture of the card: outline if found, else the guide frame."""
     if quad is None:
         quad = detect_card(frame)
+    LAST_SOURCE["frame"], LAST_SOURCE["quad"] = frame, quad
     if quad is not None:
         return warp_card(frame, quad)
     x1, y1, x2, y2 = card_box(frame, frac)
@@ -1726,7 +1826,7 @@ NUMBER_BONUS_PART = 0.10    # only the number agrees
 ART_COMPARE_LIMIT = 40      # how many printings get their picture compared per scan
 
 _HP_RE = re.compile(r"\bHP\s*\d{2,3}\b|\b\d{2,3}\s*HP\b", re.I)
-_SKIP_LINE_RE = re.compile(r"evolves|put .* on|\bstage\s*\d\b.*\bfrom\b", re.I)
+_SKIP_LINE_RE = re.compile(r"evolves|put .* on|\bstage\s*\d\b.*\bfrom\b|nintendo|creatures|game\s*frea|illus", re.I)
 TITLE_JUNK = {"basic", "stage", "stage1", "stage2", "trainer", "item", "supporter", "stadium",
               "tool", "pokemon", "hp", "lv", "level", "ace", "spec", "restored", "technical", "machine",
               "special"}
@@ -1740,10 +1840,23 @@ def title_variants(text):
     t = re.sub(r"\b\d+\b", " ", t)          # stray numbers (HP without its letters, stage numbers)
     t = clean_read(t)
     out = [t] if len(norm(t)) >= 3 else []
-    kept = " ".join(w for w in t.split() if norm(w) not in TITLE_JUNK)
+    words = [w for w in t.split() if norm(w) not in TITLE_JUNK and not _looks_like_label(w)]
+    # the small BASIC / STAGE label is often misread ("ASIS", "BAS1C"): when a line starts with a
+    # short ALL-CAPS word followed by an ordinary name, also try the line without it
+    if len(words) >= 2 and words[0].isupper() and 2 <= len(words[0]) <= 7 and not words[1].isupper():
+        words = words[1:]
+    kept = " ".join(words)
     if kept and kept != t and len(norm(kept)) >= 3:
         out.append(kept)
     return out
+
+
+def _looks_like_label(word):
+    """A misread BASIC, STAGE or TRAINER label (all capitals, close in spelling)."""
+    if not word.isupper() or len(word) < 3:
+        return False
+    w = norm(word)
+    return any(similarity(w, lab) >= 0.6 for lab in ("basic", "stage", "trainer", "supporter"))
 
 
 def read_title_reads(card, mode, catalog=None, treatments=("plain", "contrast", "inverted"),
@@ -1969,6 +2082,7 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
         return finish(dict(base, cands=name_cands, matches=None, note=note))
 
     ms = []
+    failed = None
     try:
         top = [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
         if top:
@@ -1976,7 +2090,7 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
         if guesses and not any(number_fit(m, guesses) >= NUMBER_BONUS_FULL for m in ms):
             for g in guesses[:2]:      # the name may be misread: look the number up by itself
                 tot = g.get("total") if str(g.get("total") or "").isdigit() else None
-                extra = cards_by_number(g["number"], tot, g.get("code"))
+                extra = cards_by_number(g["number"], tot, g.get("code"), sets)
                 if extra:
                     for m in extra:
                         name_scores.setdefault(m["name"], max(0.4, read_similarity(reads, m["name"])))
@@ -1984,11 +2098,16 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
                     break
     except SourceBusy as e:
         notes.append(str(e))
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - recorded, and explained on screen
+        failed = e
+        log_error("card lookup")
     if not ms:
-        note = ("Couldn't find that card in the card database. Type its name and press Search, "
-                "or type its number (like 025/165).")
+        if failed is not None:
+            note = ("The card database didn't answer properly (it is being shut down by its owners and "
+                    "often has errors). Wait a moment and press Search, or type the number again.")
+        else:
+            note = ("Couldn't find that card in the card database. Type its name and press Search, "
+                    "or type its number (like 025/165).")
         emit("names", {"cands": [dict(c) for c in name_cands], "reads": list(reads), "mode": mode, "note": note})
         return finish(dict(base, cands=name_cands, matches=None, note=note))
 
@@ -2025,6 +2144,21 @@ def save_debug(debug_dir, cards, res, mode="pokemon"):
     d.mkdir(parents=True, exist_ok=True)
     for i, c in enumerate(cards):
         write_image(d / f"card{i}.jpg", c)
+    src = LAST_SOURCE.get("frame")
+    if src is not None:     # the whole photo, with the outline the app found drawn in green
+        try:
+            view = src.copy()
+            if LAST_SOURCE.get("quad") is not None:
+                cv2.polylines(view, [np.asarray(LAST_SOURCE["quad"], np.int32)], True, (0, 255, 0), 4)
+            else:
+                cv2.putText(view, "no card outline found - used the guide box", (20, 50),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
+            f = 1280.0 / max(view.shape[:2])
+            if f < 1:
+                view = cv2.resize(view, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+            write_image(d / "photo.jpg", view)
+        except Exception:  # noqa: BLE001
+            pass
 
     def pct(v):
         return "-" if v is None else f"{v:.2f}"
@@ -3739,7 +3873,9 @@ class AddCardDialog(tk.Toplevel):
             self.cands_are_prints = False
             self._show_candidates(self.cands)
             if val.get("reads") and not self._typed and not self.name_var.get().strip():
-                self.name_var.set(max(val["reads"], key=lambda r: r[1])[0])
+                best = self.cands[0]["name"] if self.cands and (self.cands[0].get("final") or 0) >= 0.6 else \
+                    max(val["reads"], key=lambda r: (len(r[0].split()) == 1, r[1]))[0]
+                self.name_var.set(best)
             if not self.cands:
                 self.msg_var.set(val.get("note") or "Reading the number at the bottom...")
             else:
@@ -3893,7 +4029,7 @@ class AddCardDialog(tk.Toplevel):
         self._job += 1
         token = self._job
         self.msg_var.set(f"Looking up #{num}" + (f"/{total}" if total else f" ({code})" if code else "") + "...")
-        self._bg(lambda: cards_by_number(num, total, code),
+        self._bg(lambda: cards_by_number(num, total, code, self.sets),
                  lambda ok, val: self._on_number(token, ok, val, num, total, code, fallback))
 
     def _on_number(self, token, ok, val, num, total, code, fallback):
@@ -3936,9 +4072,15 @@ class AddCardDialog(tk.Toplevel):
         if isinstance(err, SourceBusy):
             self.msg_var.set(f"The card database asked us to slow down. Wait about {err.seconds} "
                              "seconds, then try again.")
+        elif isinstance(err, SourceDown):
+            log_error("card lookup (confirm window)", (type(err), err, err.__traceback__))
+            self.msg_var.set("The card database had an error (it is being shut down by its owners and "
+                             "often fails). Wait a few seconds and try again - it usually works on a "
+                             "second try. You can also add the card by name only.")
         else:
-            self.msg_var.set("Couldn't reach the card database - check your internet connection. "
-                             "You can still add the card by its name.")
+            log_error("card lookup (confirm window)", (type(err), err, err.__traceback__))
+            self.msg_var.set("Couldn't reach the card database - check your internet connection, then "
+                             "try again. You can still add the card by name only.")
 
     def _on_printings(self, token, ok, val):
         if token != self._job:
@@ -6302,7 +6444,8 @@ class ScannerApp:
             self.run_batch(frame)
             return
         best = sorted(self.frame_buffer, key=lambda t: -t[0])[:3]   # sharpest frames first
-        cards = [extract_card(frame, quad) for _, frame, quad in best]
+        # sharpest last, so the diagnostics keep the photo of the card that is read first
+        cards = [extract_card(frame, quad) for _, frame, quad in reversed(best)][::-1]
         self.run_add_dialog(cards)
 
     def scan_file(self):
