@@ -436,6 +436,28 @@ tbl[250:950, 110:610] = c2
 q = app.detect_card(tbl)
 check("card chosen over the table around it", q is not None and abs(q[0][0] - 110) < 25 and abs(q[2][1] - 950) < 25, q)
 
+# batch: several cards on a patterned dark table and on a white one
+bat_rng = np.random.default_rng(3)
+for bg in ((40, 55, 80), (225, 225, 228)):
+    scene = np.zeros((1080, 1920, 3), np.uint8)
+    scene[:] = bg
+    cv2.randn(scene, bg, (14, 14, 14))
+    for k in range(0, 1920, 37):
+        cv2.line(scene, (k, 0), (k + 60, 1080), tuple(max(0, v - 25) for v in bg), 3)
+    for i in range(6):
+        x, y = 120 + (i % 3) * 600, 80 + (i // 3) * 520
+        cd = np.full((440, 316, 3), (60, 205, 235) if i % 2 == 0 else (205, 205, 210), np.uint8)
+        cd[18:422, 14:302] = tuple(int(v) for v in bat_rng.integers(40, 220, 3))
+        scene[y:y + 440, x:x + 316] = cd
+    qs = app.find_cards(scene)
+    check(f"batch finds 6 cards on table {bg}", len(qs) == 6 and
+          all(120000 < cv2.contourArea(q.astype("float32")) < 165000 for q in qs),
+          [int(cv2.contourArea(q.astype("float32"))) for q in qs])
+check("clear name asked alone", app.lookup_names([("Bronzor", 0.99), ("Bronzong", 0.79)]) == ["Bronzor"])
+check("tied names asked together", app.lookup_names([("Nidoran ♂", 0.97), ("Nidoran ♀", 0.97), ("Nidorino", 0.7)])
+      == ["Nidoran ♂", "Nidoran ♀"])
+check("unsure names asked together", len(app.lookup_names([("Pikachu", 0.8), ("Raichu", 0.6), ("Pichu", 0.5)])) == 3)
+
 CORNER = {"calls": 0}
 
 

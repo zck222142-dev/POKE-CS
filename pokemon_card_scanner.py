@@ -967,7 +967,9 @@ def cards_by_number(number, total=None, set_code=None, sets=None):
                     [x for x in sets.sets.values() if x["id"].upper() == code]
         else:
             cands = [x for x in sets.sets.values() if x.get("total") == tot]
-        cands = sorted(cands, key=lambda x: x.get("released", ""), reverse=True)[:4]
+        gallery = num[:2] in ("TG", "GG")   # Trainer / Galarian Gallery numbers are like TG26
+        cands = [x for x in cands if x["id"].lower().endswith(("tg", "gg")) == gallery] or cands
+        cands = sorted(cands, key=lambda x: x.get("released", ""), reverse=True)[:6]
         out = []
         for st in cands:
             for v in dict.fromkeys([norm_number(num), num]):
@@ -1694,25 +1696,9 @@ def find_cards(frame, max_cards=24):
     best = []          # outlines from every setting below; duplicates are dropped afterwards
 
     def consider(c, prio):
-        area = cv2.contourArea(c)
-        if area < 0.004 * sw * sh or area > 0.6 * sw * sh:
-            return
-        hull = cv2.convexHull(c)
-        approx = cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(hull, True), True)
-        if len(approx) == 4:
-            pts = approx.reshape(4, 2)
-        else:
-            rect = cv2.minAreaRect(hull)
-            rect_area = rect[1][0] * rect[1][1]
-            if rect_area <= 0 or cv2.contourArea(hull) / rect_area < 0.86:
-                return
-            pts = cv2.boxPoints(rect)
-        q = order_quad(pts)
-        wd = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
-        ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
-        if wd <= 0 or ht <= 0 or abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) > 0.14:
-            return
-        best.append((prio, cv2.contourArea(q.astype("float32")), q))
+        q = _fit_quad(c, 0.004 * sw * sh, 0.6 * sw * sh)      # card-shaped, square-ish, filled
+        if q is not None:
+            best.append((prio, cv2.contourArea(q.astype("float32")), q))
 
     for lo, hi, close in ((30, 90, 5), (10, 45, 5), (20, 60, 11)):
         edges = cv2.Canny(g, lo, hi)
@@ -1720,11 +1706,8 @@ def find_cards(frame, max_cards=24):
         cnts, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in cnts:
             consider(c, 0)
-    # plain light / dark separation: cards against an evenly coloured table
-    _, otsu = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    for mask in (otsu, 255 - otsu):
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    # colour and light / dark separation (silver and yellow edges, patterned tables)
+    for mask in _card_masks(small):
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in cnts:
             consider(c, 1)      # used only where the edge search found nothing
@@ -1782,7 +1765,7 @@ def extract_card(frame, quad=None, frac=BOX_HEIGHT_FRACTION):
     """Best-effort flat picture of the card: outline if found, else the guide frame."""
     if quad is None:
         quad = detect_card(frame)
-    LAST_SOURCE["frame"], LAST_SOURCE["quad"] = frame, quad
+    LAST_SOURCE["frame"], LAST_SOURCE["quad"], LAST_SOURCE["quads"] = frame, quad, None
     if quad is not None:
         return warp_card(frame, quad)
     x1, y1, x2, y2 = card_box(frame, frac)
@@ -2160,6 +2143,18 @@ def number_text(m):
     return f"{num}/{total}" if num and total else num
 
 
+def lookup_names(ranked):
+    """Which names to ask the database about. When the best name is clearly right, just that one
+    (a smaller request, which the struggling database answers more reliably); else up to 4."""
+    if ranked and ranked[0][1] >= 0.95:
+        best = ranked[0][1]
+        same = [n for n, s in ranked if abs(s - best) < 0.01]             # e.g. Nidoran ♂ and ♀
+        rest = [s for n, s in ranked if abs(s - best) >= 0.01]
+        if not rest or best - rest[0] >= 0.1:
+            return same[:4]
+    return [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
+
+
 def _merge_prints(first, second):
     seen = {m.get("sid") for m in first}
     return first + [m for m in second if m.get("sid") not in seen]
@@ -2274,7 +2269,7 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
     ms = []
     failed = None
     try:
-        top = [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
+        top = lookup_names(ranked)
         if top:
             ms = prints_for_names(top)
     except SourceBusy as e:
@@ -2303,7 +2298,7 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
     if not ms and failed is not None and online:
         time.sleep(4)          # the database often fails for a few seconds: try once more by itself
         try:
-            top = [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
+            top = lookup_names(ranked)
             ms = prints_for_names(top) if top else []
             if not ms and guesses:
                 g = guesses[0]
@@ -2360,7 +2355,12 @@ def save_debug(debug_dir, cards, res, mode="pokemon"):
     if src is not None:     # the whole photo, with the outline the app found drawn in green
         try:
             view = src.copy()
-            if LAST_SOURCE.get("quad") is not None:
+            if LAST_SOURCE.get("quads"):          # batch: every card outline found in the photo
+                for i, bq in enumerate(LAST_SOURCE["quads"], 1):
+                    cv2.polylines(view, [np.asarray(bq, np.int32)], True, (0, 255, 0), 4)
+                    cx, cy = np.asarray(bq).mean(axis=0)
+                    cv2.putText(view, str(i), (int(cx), int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (0, 255, 0), 4)
+            elif LAST_SOURCE.get("quad") is not None:
                 cv2.polylines(view, [np.asarray(LAST_SOURCE["quad"], np.int32)], True, (0, 255, 0), 4)
             else:
                 cv2.putText(view, "no card outline found - used the guide box", (20, 50),
@@ -2375,7 +2375,8 @@ def save_debug(debug_dir, cards, res, mode="pokemon"):
     def pct(v):
         return "-" if v is None else f"{v:.2f}"
 
-    lines = [f"Card type: {mode}", res.get("name_list", ""), "", "Name reads (text, confidence):"]
+    lines = [f"App version: {APP_VERSION}", f"Card type: {mode}", res.get("name_list", ""), "",
+             "Name reads (text, confidence):"]
     lines += [f"  {t!r}  {c:.2f}" for t, c in res.get("reads", [])]
     lines += ["", "Small print along the bottom (raw lines):"]
     lines += [f"  {t!r}" for t in res.get("number_reads", [])]
@@ -6819,6 +6820,7 @@ class ScannerApp:
                                 "'Add to deck' first.")
             return 0
         quads = find_cards(frame)
+        LAST_SOURCE.update(frame=frame, quad=None, quads=list(quads))
         if not quads:
             messagebox.showinfo(APP_NAME, "I couldn't find any cards in that picture. Spread the cards "
                                 "out on a plain table whose colour is different from the card edges (a dark "
