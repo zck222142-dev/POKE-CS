@@ -1601,8 +1601,28 @@ def detect_card(frame):
                 found.append(q)
     if not found:
         return None
-    best = max(found, key=lambda q: cv2.contourArea(q.astype("float32")))
+    best = max(found, key=_outline_score)
+    centre = best.mean(axis=0)
+    best = centre + (best - centre) * 1.015      # a sliver bigger, so text at the very edge isn't clipped
+    best[:, 0] = np.clip(best[:, 0], 0, sw - 1)
+    best[:, 1] = np.clip(best[:, 1], 0, sh - 1)
     return portrait_quad(best / scale)
+
+
+def _skew_degrees(q):
+    """How far the worst corner is from a right angle."""
+    worst = 0.0
+    for i in range(4):
+        v1, v2 = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
+        cos = float(np.dot(v1, v2) / max(np.linalg.norm(v1) * np.linalg.norm(v2), 1e-6))
+        worst = max(worst, abs(np.degrees(np.arccos(max(-1.0, min(1.0, cos)))) - 90.0))
+    return worst
+
+
+def _outline_score(q):
+    """Bigger is better, but a skewed outline (a shadow pulling a corner out) loses points:
+    a few degrees is normal camera tilt, each degree beyond 6 costs 5% of the score."""
+    return cv2.contourArea(q.astype("float32")) * max(0.05, 1.0 - max(0.0, _skew_degrees(q) - 6.0) / 20.0)
 
 
 def refine_quad(frame, quad):
@@ -1886,6 +1906,9 @@ def title_variants(text):
     """A line read near the top of the card -> possible names (with and without words like BASIC)."""
     if _SKIP_LINE_RE.search(text):          # 'Evolves from Ivysaur' would match the wrong card
         return []
+    # older cards print "LV.20 60 HP" after the name, often misread ("IV. 60HI"): stop there
+    cut = re.split(r"\s(?=(?:[LI1l]\s?V\b|[LI1l]V[.,:]|\S*\d))", text, maxsplit=1)
+    head = cut[0] if len(cut) > 1 and len(norm(cut[0])) >= 3 else None
     t = _HP_RE.sub(" ", text)
     t = re.sub(r"\b\d+\b", " ", t)          # stray numbers (HP without its letters, stage numbers)
     t = clean_read(t)
@@ -1900,6 +1923,10 @@ def title_variants(text):
     kept = " ".join(words)
     if kept and kept != t and len(norm(kept)) >= 3:
         out.append(kept)
+    if head:
+        h = clean_read(" ".join(w for w in head.split() if norm(w) not in TITLE_JUNK and not _looks_like_label(w)))
+        if len(norm(h)) >= 3 and h not in out:
+            out.append(h)
     return out
 
 

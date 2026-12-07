@@ -213,6 +213,9 @@ check("clean reads looked up first", app.lookup_texts([("volvesfromLarvitar", 0.
                                                          ("Pupitar", 0.87)])[0] == "Pupitar")
 check("label-only line is not a name", app.title_variants("BASIC") == [] and app.title_variants("STAGE 1") == []
       and app.title_variants("BASlC") == [])
+check("name cut at LV / misread HP", "Nidorand" in app.title_variants("Nidorand LV. 60HI")
+      and "Nidorand" in app.title_variants("Nidorand IV, 60HI") and "Mew ex" in app.title_variants("Mew ex HP180"),
+      (app.title_variants("Nidorand LV. 60HI"), app.title_variants("Mew ex HP180")))
 check("copyright line skipped", app.title_variants("G2025 PokemonNintendoCreaturesGAME FREAx") == [])
 
 cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
