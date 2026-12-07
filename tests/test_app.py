@@ -201,16 +201,49 @@ check("title variants drop HP and BASIC", "Pikachu" in app.title_variants("BASIC
 check("evolves-from line skipped", app.title_variants("Evolves from Pikachu") == [])
 check("misread BASIC label dropped", "Yamask" in app.title_variants("ASIS Yamask"), app.title_variants("ASIS Yamask"))
 check("BAS1C label dropped", "Pikachu ex" in app.title_variants("BAS1C Pikachu ex HP 200"))
+check("misread evolves line skipped", app.title_variants("volvesfromLarvitar") == [] and
+      app.title_variants("Evolves from Larvitar") == [])
+check("NP (holo misread of HP) dropped", "Okidogi" in app.title_variants("BASIC Okidogi NP"),
+      app.title_variants("BASIC Okidogi NP"))
+check("STAGE label misread dropped", "Pupitar" in app.title_variants("STAGG1 Pupitar"))
+check("clean reads looked up first", app.lookup_texts([("volvesfromLarvitar", 0.96), ("STAGG1 Pupitar", 0.87),
+                                                         ("Pupitar", 0.87)])[0] == "Pupitar")
 check("copyright line skipped", app.title_variants("G2025 PokemonNintendoCreaturesGAME FREAx") == [])
 
 cat = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
 cat._run()
-check("name catalog downloads", cat.ready and len(cat.entries) == 4)
+check("name catalog downloads", cat.ready and len(cat.entries) == 4 and "ready" in cat.status())
 check("name rank", cat.rank([("Pikachu", 0.9)])[0][0] == "Pikachu")
 check("name suggest", cat.suggest("pika")[0] == "Pikachu")
 
+# the name list keeps going after a server error, and resumes from a saved part
+FLAKY2 = {"n": 0}
+
+
+def flaky_names(path, params=None, timeout=20):
+    FLAKY2["n"] += 1
+    if FLAKY2["n"] in (1, 2):
+        return Resp({}, 503)
+    return fake_api(path, params, timeout)
+
+
+app.card_api = flaky_names
+real_sleep = app.time.sleep
+app.time.sleep = lambda s: None
+cat2 = app.NameCatalog(Path(tempfile.mkdtemp()) / "names.json")
+check("name list survives server errors", cat2._download() is not None and FLAKY2["n"] >= 3)
+app.card_api = fake_api
+app.time.sleep = real_sleep
+
 # ------------------------------------------------------------------ tests: recognition
 photo = IMAGES["img://sv3pt5-25"].copy()
+# no name list yet: the clean read is looked up, not the misread evolves line
+empty = app.NameCatalog(Path(tempfile.mkdtemp()) / "none.json")
+OCR["title"] = [("volvesfromRaichu", 0.96), ("STAGG1 Pikachu", 0.87)]
+OCR["number"] = []
+res = app.recognize([IMAGES["img://sv1-62"].copy()], empty, sets=sets)
+check("works without the name list", res["matches"] and res["matches"][0]["name"] == "Pikachu", res.get("note"))
+
 OCR["title"] = [("BASIC Pikachu HP 60", 0.95)]
 OCR["number"] = [("Illus. Someone", 0.9), ("025/165", 0.9)]
 events = []

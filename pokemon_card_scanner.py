@@ -1271,6 +1271,7 @@ class NameCatalog:
         self.gcount = []       # number of trigrams in each entry
         self.ready = False
         self.progress = None   # (page, pages) while downloading
+        self.failed = False
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -1296,8 +1297,27 @@ class NameCatalog:
             finally:
                 self.progress = None
 
+    def status(self):
+        """One line for the screen about the name list."""
+        if self.progress:
+            return f"Downloading the card name list: page {self.progress[0]} of {self.progress[1]}"
+        if self.ready:
+            return f"Card name list ready ({len(self.entries):,} names)"
+        if self.failed:
+            return "The card name list couldn't be downloaded (the database had errors). It tries again next start."
+        return "Card name list: starting..."
+
     def _download(self):
+        part = self.path.with_name(self.path.stem + "_partial.json")
         found, page, pages = set(), 1, 1
+        try:                       # carry on where a previous start stopped
+            saved = json.loads(part.read_text(encoding="utf-8"))
+            if time.time() - float(saved.get("started", 0)) < 7 * 86400:
+                found, page = set(saved.get("names", [])), int(saved.get("next_page", 1))
+                pages = max(page, int(saved.get("pages", page)))
+        except Exception:
+            pass
+        started = time.time()
         while page <= pages:
             r = None
             for tries in range(10):        # the database is unreliable: be patient, page by page
@@ -1314,12 +1334,19 @@ class NameCatalog:
                 r = None
                 time.sleep(min(60, 5 * (tries + 1)))
             if r is None:
+                self.failed = True
                 return None
             js = r.json()
             found.update(str(c.get("name")) for c in js.get("data", []) if c.get("name"))
             pages = max(1, math.ceil(int(js.get("totalCount") or 0) / 250))
             self.progress = (page, pages)
             page += 1
+            if page % 5 == 0:
+                save_json(part, {"started": started, "names": sorted(found), "next_page": page, "pages": pages})
+        try:
+            part.unlink()
+        except OSError:
+            pass
         return sorted(found)
 
     def build(self, names):
@@ -1496,7 +1523,28 @@ def _fit_quad(c, min_area, max_area):
     ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
     if wd <= 0 or ht <= 0 or abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) > 0.14:
         return None
+    if not _card_shaped(q):
+        return None
+    if area / max(cv2.contourArea(q.astype("float32")), 1.0) < 0.85:
+        return None          # the outline doesn't fill the 4 corners: a shadow or hand is attached
     return q
+
+
+def _card_shaped(q):
+    """A photographed card is a rectangle seen at a slight angle: corners near 90 degrees and
+    opposite sides of similar length. A shadow stuck to the card makes a skewed shape instead."""
+    sides = [np.linalg.norm(q[(i + 1) % 4] - q[i]) for i in range(4)]
+    if min(sides) <= 0:
+        return False
+    for a, b in ((0, 2), (1, 3)):
+        if min(sides[a], sides[b]) / max(sides[a], sides[b]) < 0.75:
+            return False
+    for i in range(4):
+        v1, v2 = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
+        cos = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2)))
+        if abs(cos) > 0.36:          # more than about 21 degrees away from square
+            return False
+    return True
 
 
 def _card_masks(small):
@@ -1825,8 +1873,8 @@ NUMBER_BONUS_FULL = 0.35    # number AND set (code or printed total) agree: very
 NUMBER_BONUS_PART = 0.10    # only the number agrees
 ART_COMPARE_LIMIT = 40      # how many printings get their picture compared per scan
 
-_HP_RE = re.compile(r"\bHP\s*\d{2,3}\b|\b\d{2,3}\s*HP\b", re.I)
-_SKIP_LINE_RE = re.compile(r"evolves|put .* on|\bstage\s*\d\b.*\bfrom\b|nintendo|creatures|game\s*frea|illus", re.I)
+_HP_RE = re.compile(r"\b[HN]\s?P\s*\d{0,3}\b|\b\d{2,3}\s*[HN]P\b")      # HP (holo shine can make it NP)
+_SKIP_LINE_RE = re.compile(r"vo?lves|evolv|from\s?[A-Z][a-z]|put .* on|\bstage\s*\d\b.*\bfrom\b|nintendo|creatures|game\s*frea|illus", re.I)
 TITLE_JUNK = {"basic", "stage", "stage1", "stage2", "trainer", "item", "supporter", "stadium",
               "tool", "pokemon", "hp", "lv", "level", "ace", "spec", "restored", "technical", "machine",
               "special"}
@@ -1895,6 +1943,25 @@ def read_name_reads(prepared, catalog, mode="pokemon"):
         reads += read_title_reads(cv2.rotate(prepared[0], cv2.ROTATE_180), mode, catalog,
                                   ("plain", "contrast"))          # upside down?
     return reads
+
+
+def lookup_texts(reads, limit=3):
+    """The reads most worth asking the database about: short, clean ones first (a label-free
+    'Pupitar' beats a long misread line), then the first long word of the best read."""
+    seen, out = set(), []
+    ranked = sorted(reads, key=lambda r: (len(r[0].split()) > 2,
+                                          any(len(w) > 13 for w in r[0].split()),   # words run together
+                                          -round(r[1], 1), len(r[0].split())))
+    for text, _ in ranked:
+        k = norm(text)
+        if len(k) >= 3 and k not in seen:
+            seen.add(k)
+            out.append(text)
+    if reads:
+        words = [w for w in max(reads, key=lambda r: r[1])[0].split() if len(w) >= 4 and not w.isupper()]
+        if words and norm(words[0]) not in seen:
+            out.append(words[0])
+    return out[:limit]
 
 
 def read_similarity(reads, name):
@@ -2051,10 +2118,13 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
     name_scores = dict(catalog.rank(reads, limit=8)) if catalog is not None and catalog.ready else {}
     notes = []
     if reads and online and (catalog is None or not catalog.ready or max(name_scores.values(), default=0.0) < 0.7):
-        best_text = max(reads, key=lambda r: r[1])[0]
         try:   # the local name list is unsure (or not loaded yet): ask the database too
-            for nm in name_autocomplete(best_text)[:5]:
-                name_scores.setdefault(nm, max(0.45, read_similarity(reads, nm)))
+            for text in lookup_texts(reads):
+                found = name_autocomplete(text)[:5]
+                for nm in found:
+                    name_scores.setdefault(nm, max(0.45, read_similarity(reads, nm)))
+                if found:
+                    break
         except SourceBusy as e:
             notes.append(str(e))
         except Exception:
@@ -2066,7 +2136,8 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
 
     guesses, number_reads = (read_number(cards[0], sets) if (read_num and cards) else ([], []))
     base = {"reads": reads, "notes": notes, "mode": mode, "number_reads": number_reads,
-            "guesses": guesses, "hit": None, "confirmed": None}
+            "guesses": guesses, "hit": None, "confirmed": None,
+            "name_list": catalog.status() if catalog is not None else ""}
 
     def finish(res):
         if debug_dir:
@@ -2079,6 +2150,8 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
     if not online or not (ranked or guesses):
         note = ("No internet, so the card can't be looked up." if not online else
                 "Couldn't read this card. Type a few letters of its name, or its number (like 025/165).")
+        if online and catalog is not None and not catalog.ready:
+            note += f" ({catalog.status()} - reading names works much better once it's done.)"
         return finish(dict(base, cands=name_cands, matches=None, note=note))
 
     ms = []
@@ -2163,7 +2236,7 @@ def save_debug(debug_dir, cards, res, mode="pokemon"):
     def pct(v):
         return "-" if v is None else f"{v:.2f}"
 
-    lines = [f"Card type: {mode}", "", "Name reads (text, confidence):"]
+    lines = [f"Card type: {mode}", res.get("name_list", ""), "", "Name reads (text, confidence):"]
     lines += [f"  {t!r}  {c:.2f}" for t, c in res.get("reads", [])]
     lines += ["", "Small print along the bottom (raw lines):"]
     lines += [f"  {t!r}" for t in res.get("number_reads", [])]
@@ -4805,7 +4878,8 @@ class SettingsWindow(tk.Toplevel):
                   style="Panel.TLabel", font=F(11, "bold")).pack(anchor="w")
         ttk.Label(f, style="PanelMuted.TLabel", justify="left", wraplength=460, text=(
             "Your cards, settings and scan photos are saved in your Documents folder and are "
-            "kept when the app updates.")).pack(anchor="w", pady=(4, 14))
+            "kept when the app updates.")).pack(anchor="w", pady=(4, 6))
+        ttk.Label(f, style="PanelMuted.TLabel", text=self.app.catalog.status()).pack(anchor="w", pady=(0, 14))
         ttk.Checkbutton(f, text="Read the card number at the bottom (like 025/165)",
                         variable=self.num_var,
                         command=lambda: self.app.set_option("read_number", bool(self.num_var.get()))
