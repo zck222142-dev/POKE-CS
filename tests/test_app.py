@@ -426,6 +426,16 @@ white[190:890, 710:1210] = yc
 q = app.detect_card(white)
 check("yellow card on white table found", q is not None and abs(q[0][0] - 710) < 25 and abs(q[2][1] - 890) < 25, q)
 
+# a light table area running into the picture edges (card-shaped by chance) with the card on it
+tbl = np.full((1280, 720, 3), 30, np.uint8)
+tbl[0:1150, 0:720] = (225, 225, 225)
+cv2.randn(tbl[0:1150], (225, 225, 225), (5, 5, 5))
+c2 = np.full((700, 500, 3), (60, 205, 235), np.uint8)
+c2[28:672, 24:476] = (200, 140, 60)
+tbl[250:950, 110:610] = c2
+q = app.detect_card(tbl)
+check("card chosen over the table around it", q is not None and abs(q[0][0] - 110) < 25 and abs(q[2][1] - 950) < 25, q)
+
 CORNER = {"calls": 0}
 
 

@@ -1621,7 +1621,7 @@ def detect_card(frame):
                 found.append(q)
     if not found:
         return None
-    best = max(found, key=_outline_score)
+    best = max(found, key=lambda q: _outline_score(q, sw, sh))
     centre = best.mean(axis=0)
     best = centre + (best - centre) * 1.015      # a sliver bigger, so text at the very edge isn't clipped
     best[:, 0] = np.clip(best[:, 0], 0, sw - 1)
@@ -1639,10 +1639,23 @@ def _skew_degrees(q):
     return worst
 
 
-def _outline_score(q):
-    """Bigger is better, but a skewed outline (a shadow pulling a corner out) loses points:
-    a few degrees is normal camera tilt, each degree beyond 6 costs 5% of the score."""
-    return cv2.contourArea(q.astype("float32")) * max(0.05, 1.0 - max(0.0, _skew_degrees(q) - 6.0) / 20.0)
+def _edges_touched(q, w, h):
+    """How many sides of the picture the outline runs into."""
+    m = 0.015 * max(w, h)
+    xs, ys = q[:, 0], q[:, 1]
+    return int(xs.min() <= m) + int(xs.max() >= w - 1 - m) + int(ys.min() <= m) + int(ys.max() >= h - 1 - m)
+
+
+def _outline_score(q, w=None, h=None):
+    """Bigger is better, but:
+    - a skewed outline (a shadow pulling a corner out) loses points: a few degrees is normal
+      camera tilt, each degree beyond 6 costs 5% of the score;
+    - an outline that runs into two or more sides of the picture is usually the table, not a card
+      lying on it, so it keeps only a third of its score (it still wins if it is the only one)."""
+    score = cv2.contourArea(q.astype("float32")) * max(0.05, 1.0 - max(0.0, _skew_degrees(q) - 6.0) / 20.0)
+    if w is not None and _edges_touched(q, w, h) >= 2:
+        score *= 0.33
+    return score
 
 
 def refine_quad(frame, quad):
@@ -2287,6 +2300,19 @@ def recognize(cards, catalog, debug_dir=None, online=True, emit=None, mode="poke
                 failed = e
             else:
                 notes.append("The number lookup failed (database error), so the set may be wrong.")
+    if not ms and failed is not None and online:
+        time.sleep(4)          # the database often fails for a few seconds: try once more by itself
+        try:
+            top = [n for n, s in ranked[:4] if s >= 0.45] or [n for n, _ in ranked[:1]]
+            ms = prints_for_names(top) if top else []
+            if not ms and guesses:
+                g = guesses[0]
+                tot = g.get("total") if str(g.get("total") or "").isdigit() else None
+                ms = cards_by_number(g["number"], tot, g.get("code"), sets)
+            if ms:
+                failed = None
+        except Exception:  # noqa: BLE001
+            log_error("card lookup (second try)")
     if not ms:
         if failed is not None:
             note = ("The card database didn't answer properly (it is being shut down by its owners and "
