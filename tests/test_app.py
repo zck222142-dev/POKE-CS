@@ -482,6 +482,17 @@ qs = app.find_cards(touch)
 check("batch finds 4 touching cards", len(qs) == 4 and
       all(105000 < cv2.contourArea(q.astype("float32")) < 160000 for q in qs),
       [q.astype(int).tolist() for q in qs])
+# batch: a 2 x 2 group with only thin gaps merges into one card-shaped block
+blk = np.full((1280, 720, 3), (45, 58, 75), np.uint8)
+cv2.randn(blk, (45, 58, 75), (12, 12, 12))
+for i, (x, y) in enumerate(((66, 190), (378, 196), (66, 626), (378, 632))):
+    cd = np.full((428, 304, 3), (60, 205, 235) if i in (0, 3) else (200, 200, 205), np.uint8)
+    cd[16:412, 14:290] = (70 + 40 * i, 170, 210 - 30 * i)
+    blk[y:y + 428, x:x + 304] = cd
+qs = app.find_cards(blk)
+check("batch splits a 2x2 block", len(qs) == 4 and
+      all(105000 < cv2.contourArea(q.astype("float32")) < 160000 for q in qs),
+      [q.astype(int).tolist() for q in qs])
 check("clear name asked alone", app.lookup_names([("Bronzor", 0.99), ("Bronzong", 0.79)]) == ["Bronzor"])
 check("tied names asked together", app.lookup_names([("Nidoran ♂", 0.97), ("Nidoran ♀", 0.97), ("Nidorino", 0.7)])
       == ["Nidoran ♂", "Nidoran ♀"])

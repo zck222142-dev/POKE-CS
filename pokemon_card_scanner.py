@@ -1721,6 +1721,12 @@ def find_cards(frame, max_cards=24):
             consider(c, 1)      # used only where the edge search found nothing
     if not best:
         return []
+    four = []
+    for prio, a, q in best:      # card-shaped, but the table shows down the middle: a 2 x 2 group
+        if _middle_line_darkness(q, g) < 0.6:
+            for column in _split_quad(q, 2, g, side_by_side=True):         # the two columns first
+                four += [(prio, a / 4, piece) for piece in _split_quad(column, 2, g, side_by_side=False)]
+    best += four
     med = float(np.median([a for _, a, _ in best]))
     grown = []
     for prio, a, q in best:      # a card-shaped outline 4 times the usual size: 4 cards in a square
@@ -1763,48 +1769,86 @@ def _card_ratio_ok(q):
     return wd > 0 and ht > 0 and abs(min(wd, ht) / max(wd, ht) - CARD_RATIO) <= 0.14
 
 
-def _cut_points(q, k, gray, wide):
-    """Where to cut a k-card blob: near each even split, on the darkest line across it (the thin
-    strip of table or shadow between two cards). Returns fractions along the long side."""
-    even = [i / k for i in range(k + 1)]
-    if gray is None:
-        return even
+def _strip_of(q, gray, wide):
+    """Straighten an outline so its long side (or, if wide, its width) runs down the picture.
+    Returns (strip, matrix back to the photo) or (None, None)."""
     a, b, c, d = q
     long_len = int(max(np.linalg.norm(b - a), np.linalg.norm(c - d)) if wide else
                    max(np.linalg.norm(d - a), np.linalg.norm(c - b)))
     short_len = int(max(np.linalg.norm(d - a), np.linalg.norm(c - b)) if wide else
                     max(np.linalg.norm(b - a), np.linalg.norm(c - d)))
     if long_len < 20 or short_len < 10:
-        return even
-    # straighten the blob so the long side runs down the picture
+        return None, None
     src = np.array([a, d, c, b] if wide else [a, b, c, d], dtype="float32")
     dst = np.array([[0, 0], [short_len - 1, 0], [short_len - 1, long_len - 1], [0, long_len - 1]], dtype="float32")
-    strip = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(src, dst), (short_len, long_len))
-    prof = strip[:, int(short_len * 0.1):max(int(short_len * 0.9), int(short_len * 0.1) + 1)].mean(axis=1)
-    prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")
-    cuts = [0.0]
-    for i in range(1, k):
-        mid = int(long_len * i / k)
-        win = max(3, int(long_len * 0.12 / k))
-        lo, hi = max(1, mid - win), min(long_len - 1, mid + win)
-        cuts.append((lo + int(np.argmin(prof[lo:hi]))) / float(long_len))
-    return cuts + [1.0]
+    m = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(gray, m, (short_len, long_len)), np.linalg.inv(m)
 
 
-def _split_quad(q, k, gray=None):
-    """Cut a 4-corner outline into k pieces across its longer side (at the gaps, when the
-    picture is given; otherwise evenly)."""
+def _split_quad(q, k, gray=None, side_by_side=None):
+    """Cut a 4-corner outline into k pieces across its longer side, or side by side / one above
+    the other when side_by_side is given. With the picture given, each cut goes along the darkest
+    line near the even split (the strip of table or shadow between two cards), worked out on a
+    straightened copy and mapped back, because a photo taken at an angle makes halfway on the
+    card different from halfway along its edges in the photo."""
     q = order_quad(q)
     a, b, c, d = q                       # top-left, top-right, bottom-right, bottom-left
     wide = np.linalg.norm(b - a) + np.linalg.norm(c - d) >= np.linalg.norm(d - a) + np.linalg.norm(c - b)
-    t = _cut_points(q, k, gray, wide)
-    if wide:                                                     # wider than tall: cut left to right
-        tops = [a + (b - a) * f for f in t]
-        bots = [d + (c - d) * f for f in t]
-        return [order_quad([tops[i], tops[i + 1], bots[i + 1], bots[i]]) for i in range(k)]
-    lefts = [a + (d - a) * f for f in t]                         # taller than wide: cut top to bottom
-    rights = [b + (c - b) * f for f in t]
-    return [order_quad([lefts[i], rights[i], rights[i + 1], lefts[i + 1]]) for i in range(k)]
+    if side_by_side is not None:
+        wide = side_by_side
+    strip, back = _strip_of(q, gray, wide) if gray is not None else (None, None)
+    if strip is None:                    # no picture: even, straight-line cuts
+        t = [i / k for i in range(k + 1)]
+        if wide:
+            first = [a + (b - a) * f for f in t]
+            second = [d + (c - d) * f for f in t]
+        else:
+            first = [a + (d - a) * f for f in t]
+            second = [b + (c - b) * f for f in t]
+    else:
+        long_len, short_len = strip.shape[:2]
+        prof = strip[:, int(short_len * 0.1):max(int(short_len * 0.9), int(short_len * 0.1) + 1)].mean(axis=1)
+        prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")
+        rows = [0.0]
+        for i in range(1, k):
+            mid = int(long_len * i / k)
+            win = max(3, int(long_len * 0.2 / k))
+            lo, hi = max(1, mid - win), min(long_len - 1, mid + win)
+            rows.append(float(lo + int(np.argmin(prof[lo:hi]))))
+        rows.append(float(long_len - 1))
+
+        def to_photo(x, y):
+            v = back @ np.array([x, y, 1.0])
+            return np.array([v[0] / v[2], v[1] / v[2]], dtype="float32")
+
+        first = [to_photo(0, y) for y in rows]                 # along a-b (wide) or a-d (tall)
+        second = [to_photo(short_len - 1, y) for y in rows]    # along d-c (wide) or b-c (tall)
+        first[0], first[-1] = a, (b if wide else d)
+        second[0], second[-1] = (d if wide else b), c
+    if wide:
+        return [order_quad([first[i], first[i + 1], second[i + 1], second[i]]) for i in range(k)]
+    return [order_quad([first[i], second[i], second[i + 1], first[i + 1]]) for i in range(k)]
+
+
+def _middle_line_darkness(q, gray):
+    """Brightness of the line down the middle of an outline's width, against the outline's usual
+    brightness. A single card is bright there (0.8 and up on testers' photos); two columns of
+    cards have the table showing through (about 0.2)."""
+    q = order_quad(q)
+    a, b, c, d = q
+    wide_len = int(max(np.linalg.norm(b - a), np.linalg.norm(c - d)))
+    tall_len = int(max(np.linalg.norm(d - a), np.linalg.norm(c - b)))
+    if wide_len < 20 or tall_len < 20:
+        return 1.0
+    src = np.array([a, d, c, b], dtype="float32")          # turn it so the width runs down the picture
+    dst = np.array([[0, 0], [tall_len - 1, 0], [tall_len - 1, wide_len - 1], [0, wide_len - 1]], dtype="float32")
+    strip = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(src, dst), (tall_len, wide_len))
+    prof = strip[:, int(tall_len * 0.1):int(tall_len * 0.9)].mean(axis=1)
+    prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")
+    mid, win = wide_len // 2, max(3, int(wide_len * 0.08))
+    inner = prof[int(wide_len * 0.08):int(wide_len * 0.92)]
+    base = float(np.median(inner)) if len(inner) else 0.0
+    return float(prof[mid - win:mid + win].min()) / base if base > 0 else 1.0
 
 
 def _split_touching(c, min_area, max_area, gray=None):
