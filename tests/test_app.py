@@ -189,6 +189,10 @@ g = app.parse_number(["TG05/TG30"], sets)
 check("trainer gallery number", g and g[0]["number"] == "TG05", g)
 g = app.parse_number(["SWSH123"], sets)
 check("promo number", g and g[0]["number"] == "SWSH123" and g[0]["total"] is None, g)
+g = app.parse_number(["eat ★ 33/1240"], sets)
+check("rarity symbol read as extra digit", g and g[0]["total"] == "124", g)
+g = app.parse_number(["x 63/1980"], sets)
+check("extra digit dropped, real total kept", g and g[0]["total"] == "198", g)
 check("no number in plain text", app.parse_number(["Illus. Ken Sugimori"], sets) == [])
 
 m = app._parse_card(DB[0])
@@ -393,6 +397,29 @@ card_img[30:670, 25:475] = (180, 120, 190)
 synthetic[190:890, 710:1210] = card_img
 q = app.detect_card(synthetic)
 check("card on textured table found", q is not None and abs(q[0][0] - 710) < 25 and abs(q[2][1] - 890) < 25, q)
+
+white = np.full((1080, 1920, 3), 228, np.uint8)
+cv2.randn(white, (228, 228, 228), (6, 6, 6))
+yc = np.full((700, 500, 3), (60, 205, 235), np.uint8)        # yellow border (BGR) ...
+yc[28:672, 24:476] = (170, 110, 160)                          # ... around a purple card
+white[190:890, 710:1210] = yc
+q = app.detect_card(white)
+check("yellow card on white table found", q is not None and abs(q[0][0] - 710) < 25 and abs(q[2][1] - 890) < 25, q)
+
+CORNER = {"calls": 0}
+
+
+def corner_engine(img):        # nothing readable in the long strip; the number shows up in a corner crop
+    h, w = img.shape[:2]
+    CORNER["calls"] += 1
+    lines = [("43/108", 0.8)] if 3 < w / h < 7 and CORNER["calls"] > 3 else []
+    return [[[[0, 10], [100, 10], [100, 40], [0, 40]], t, c] for t, c in lines], 0.01
+
+
+app._OCR["engine"] = corner_engine
+g, raw = app.read_number(IMAGES["img://sv1-63"].copy(), sets)
+check("number found in a corner crop", g and g[0]["number"] == "43" and g[0]["total"] == "108", (g, raw))
+app._OCR["engine"] = fake_engine
 
 # ------------------------------------------------------------------ tests: windows (fake screen)
 app.CameraStream = type("Cam", (), {"__init__": lambda self, *a, **k: setattr(self, "state", "none"),

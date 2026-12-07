@@ -1562,8 +1562,12 @@ def _card_masks(small):
     _, far = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
     _, light = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # colour strength: a yellow border is strongly coloured, a white or grey table and dark
+    # shadows are not, even where their brightness is almost the same as the border's
+    sat = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)[:, :, 1]
+    _, vivid = cv2.threshold(sat, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     out = []
-    for mask in (far, light, 255 - light):
+    for mask in (far, light, 255 - light, vivid):
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
         out.append(mask)
@@ -2005,7 +2009,7 @@ def read_similarity(reads, name):
 
 
 NUM_PAIR_RE = re.compile(r"(?<![A-Z0-9])((?:TG|GG|SV|RC|H)?[0-9OQDIL|]{1,3}[A-Z]?)\s*[/\\]\s*"
-                         r"((?:TG|GG|SV|RC|H)?[0-9OQDIL|]{1,3})(?![0-9])")
+                         r"((?:TG|GG|SV|RC|H)?[0-9OQDIL|]{1,5})(?![0-9])")
 PROMO_RE = re.compile(r"(?<![A-Z0-9])(SWSH|SVP|SM|XY|BW|DP|HGSS)\s*-?\s*([0-9OIL]{2,3})(?![0-9])")
 
 
@@ -2013,6 +2017,20 @@ def _fix_digits(s):
     """'O25' -> '025' but keep a prefix like TG or SV."""
     m = re.match(r"^(TG|GG|SV|RC|H)?(.*)$", s)
     return (m.group(1) or "") + m.group(2).translate(str.maketrans("OQDIL|", "000111"))
+
+
+def _fix_total(tot, sets=None):
+    """The rarity symbol after the number (a dot, diamond or star) is often read as one more digit:
+    '33/124●' -> '1240'. No set has more than 3 digits of cards, so extra digits are dropped, and
+    with the set list loaded a total that no set has is shortened if that gives a real one."""
+    if not tot.isdigit():
+        return tot
+    tot = tot[:3]
+    if sets is not None and getattr(sets, "ready", False) and not sets.known_total(tot):
+        for shorter in (tot[:-1],):
+            if len(shorter) >= 2 and sets.known_total(shorter):
+                return shorter
+    return tot
 
 
 def parse_number(texts, sets=None):
@@ -2024,7 +2042,7 @@ def parse_number(texts, sets=None):
     for a, b in NUM_PAIR_RE.findall(t):
         num, tot = _fix_digits(a), _fix_digits(b)
         if re.search(r"\d", num) and re.search(r"\d", tot):
-            out.append({"number": num, "total": tot, "code": None})
+            out.append({"number": num, "total": _fix_total(tot, sets), "code": None})
     if not out:
         for pre, digits in PROMO_RE.findall(t):
             out.append({"number": pre + _fix_digits(digits), "total": None, "code": None})
@@ -2054,7 +2072,20 @@ def read_number(card, sets=None):
         guesses = parse_number(lines, sets)
         if guesses:
             return guesses, raw
-    return parse_number(raw, sets), raw
+    guesses = parse_number(raw, sets)
+    if guesses:
+        return guesses, raw
+    # the reader shrinks a long strip, so tiny print gets smaller still: read each corner on its own
+    x0, y0, x1, y1 = NUMBER_BOX
+    for corner in ((x0, y0, x0 + 0.45 * (x1 - x0), y1), (x1 - 0.45 * (x1 - x0), y0, x1, y1)):
+        cimgs = _treatments(_prep_strip(card, corner, 4.0), grid=(2, 4))
+        for name in ("contrast", "plain"):
+            lines = [x for x, _ in ocr_lines(cimgs[name])]
+            raw.extend(lines)
+            guesses = parse_number(lines, sets)
+            if guesses:
+                return guesses, raw
+    return [], raw
 
 
 def number_fit(m, guesses):
