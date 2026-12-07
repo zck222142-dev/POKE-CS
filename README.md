@@ -115,7 +115,10 @@ your OK. Take the card away before showing the next one.
    then **visit this website**. Then allow the camera.
 4. Hold a card inside the frame on your phone. When it is sharp and still, the phone sends one
    full-resolution photo to the PC, where you confirm it.
-5. Don't want it to send by itself? Turn **Auto send** off on the phone page. The frame still turns
+5. While the phone window is open the webcam is switched off (its light goes out and the PC does
+   less work); it comes back when you close the phone window. Turn this off in **Settings > General**
+   if you want both at once.
+6. Don't want it to send by itself? Turn **Auto send** off on the phone page. The frame still turns
    green when the card is ready, and you press **Send this card**. The phone remembers your choice.
 
 ### Add without a camera

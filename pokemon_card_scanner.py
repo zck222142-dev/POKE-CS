@@ -5096,6 +5096,15 @@ class SettingsWindow(tk.Toplevel):
             "The number tells apart printings of the same card, so leave this on. Turn it off only "
             "if your camera is too blurry to read the small print and it slows you down.")).pack(
             anchor="w", pady=(2, 10), padx=(24, 0))
+        self.phonecam_var = tk.BooleanVar(value=bool(self.app.settings.get("phone_camera_off", True)))
+        ttk.Checkbutton(f, text="Turn the webcam off while scanning with the phone",
+                        variable=self.phonecam_var,
+                        command=lambda: self.app.set_option("phone_camera_off", bool(self.phonecam_var.get()))
+                        ).pack(anchor="w")
+        ttk.Label(f, style="PanelMuted.TLabel", justify="left", wraplength=460, text=(
+            "On by default. While the phone window is open the webcam is switched off (its light goes "
+            "out and the computer does less work). It comes back when you close the phone window.")).pack(
+            anchor="w", pady=(2, 10), padx=(24, 0))
         ttk.Checkbutton(f, text="Look for updates when the app starts", variable=self.upd_var,
                         command=lambda: self.app.set_option("check_updates", bool(self.upd_var.get()))
                         ).pack(anchor="w")
@@ -5703,6 +5712,7 @@ class ScannerApp:
         self.detail_var = tk.StringVar()
 
         self.stream = None
+        self.camera_paused = False          # the webcam is off while the phone link is open
         self.last_frame = None
         self.photo = None
         self.busy = False
@@ -5950,6 +5960,8 @@ class ScannerApp:
 
     # ------------------------------------------------------------ camera
     def start_camera(self):
+        if self.camera_paused:              # the phone is being used: the webcam starts when it closes
+            return
         if self.stream is not None:
             self.stream.stop()
         _, rw, rh = next((r for r in RESOLUTIONS if r[0] == self.res_var.get()), RESOLUTIONS[0])
@@ -5992,7 +6004,28 @@ class ScannerApp:
         self.set_pill("warn" if "found" in pill_text or "lost" in pill_text else "idle", pill_text)
         self.detail_var.set("")
 
+    def pause_camera(self):
+        """Turn the webcam off (its light goes out) while the phone does the scanning."""
+        self.camera_paused = True
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream = None
+        self.last_frame = None
+        self.quad = None
+        self.frame_buffer.clear()
+
+    def resume_camera(self):
+        if self.camera_paused:
+            self.camera_paused = False
+            self.start_camera()
+
     def _update_preview_once(self):
+        if self.stream is None:
+            self.last_frame = None
+            self._show_message("The webcam is off while the phone link is open.\n"
+                               "Scan with your phone. The webcam comes back when you close the "
+                               "phone window (Settings > General).", "Webcam off - using phone")
+            return
         st = self.stream.state
         if st == "opening":
             self.last_frame = None
@@ -6237,6 +6270,11 @@ class ScannerApp:
             self.check_updates = bool(value)
         elif name == "read_number":
             self.read_number = bool(value)
+        elif name == "phone_camera_off":
+            if value and self.phone is not None:
+                self.pause_camera()
+            elif not value:
+                self.resume_camera()
         elif name == "prices_on":
             self.prices_on = bool(value)
             self.apply_price_visibility()
@@ -6716,6 +6754,11 @@ class ScannerApp:
     def snap(self):
         if self.busy:
             return
+        if self.camera_paused:
+            messagebox.showinfo(APP_NAME, "The webcam is off while the phone link is open, so scan "
+                                "with your phone. Close the phone window to use the webcam again "
+                                "(or change this in Settings > General).")
+            return
         if self.last_frame is None or not self.frame_buffer:
             messagebox.showinfo(APP_NAME, "The camera isn't working yet, so there's nothing "
                                 "to snap. You can use Phone..., Photo file... or Add by name / "
@@ -7004,6 +7047,8 @@ class ScannerApp:
             return
         self.phone = link
         self.phone_window = PhoneWindow(self.root, link, self.close_phone)
+        if self.settings.get("phone_camera_off", True):
+            self.pause_camera()
         self.root.after(400, self.process_phone)
 
     def close_phone(self):
@@ -7011,6 +7056,7 @@ class ScannerApp:
             self.phone.stop()
         self.phone = None
         self.phone_window = None
+        self.resume_camera()
 
     def process_phone(self):
         link = self.phone

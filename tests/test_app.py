@@ -531,6 +531,38 @@ check("import compare runs", iw.cmp["need"] == 6)
 a.debug_var.set(True)
 a.on_debug_change()
 check("ticking diagnostics makes the folder", app.DEBUG_DIR.is_dir())
+# the webcam turns off while the phone link is open (setting on by default)
+class FakeLink:
+    def __init__(self, *a, **k):
+        import queue as _q
+        self.incoming, self.received, self.stopped = _q.Queue(), 0, False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stopped = True
+
+
+app.PhoneLink = FakeLink
+app.PhoneWindow = lambda *a, **k: fake_env.FakeWidget()
+started = []
+real_start = a.start_camera
+a.start_camera = lambda: (started.append(1), real_start())
+a.stream = app.CameraStream()
+a.open_phone()
+check("webcam off while phone is open", a.camera_paused and a.stream is None)
+a._update_preview_once()
+check("preview explains the webcam is off", "phone" in str(a.canvas.itemconfig.call_args))
+a.snap()
+check("snap explains the webcam is off", "phone" in str(app.messagebox.showinfo.call_args))
+a.close_phone()
+check("webcam back when phone closes", not a.camera_paused and started)
+a.set_option("phone_camera_off", False)
+a.open_phone()
+check("setting off keeps the webcam on", not a.camera_paused)
+a.close_phone()
+a.set_option("phone_camera_off", True)
 a.show_find(dict(a.cards[0]))
 check("find runs", True)
 a.export_view
